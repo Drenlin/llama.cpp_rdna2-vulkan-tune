@@ -1,5 +1,8 @@
 #include "ggml-vulkan-common.h"
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <numeric>
 
 #define GGML_COMMON_DECL_CPP
@@ -17068,6 +17071,9 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ggml_vk_destroy_buffer(ctx->prealloc_split_k);
     ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
     ggml_vk_destroy_buffer(ctx->sync_staging);
+    ggml_vk_destroy_buffer(ctx->async_staging);
+    ctx->async_staging_offset = 0;
+    ctx->async_staging_size   = 0;
 
     ctx->prealloc_y_last_pipeline_used = nullptr;
     ctx->prealloc_y_last_tensor_used = nullptr;
@@ -17435,6 +17441,57 @@ static ggml_backend_buffer_type_t ggml_backend_vk_get_default_buffer_type(ggml_b
     return &ctx->device->buffer_type;
 }
 
+static size_t ggml_vk_async_staging_bytes() {
+    static const size_t cached_bytes = []() -> size_t {
+        const char * val = getenv("GGML_VK_ASYNC_STAGING_MIB");
+        if (val == nullptr || val[0] == '\0') {
+            return 64ULL * 1024ULL * 1024ULL;
+        }
+        char * end = nullptr;
+        long   mib = std::strtol(val, &end, 10);
+        if (end == val || mib <= 0) {
+            return 0;
+        }
+        mib = std::min<long>(mib, 1024);
+        return static_cast<size_t>(mib) * 1024ULL * 1024ULL;
+    }();
+    return cached_bytes;
+}
+
+static bool ggml_vk_rebar_direct_copy_enabled() {
+    static const bool enabled = []() -> bool {
+        const char * val = getenv("GGML_VK_REBAR_DIRECT_COPY");
+        return val == nullptr || val[0] == '\0' || std::strcmp(val, "0") != 0;
+    }();
+    return enabled;
+}
+
+static vk_context ggml_vk_get_cpy_ctx(ggml_backend_vk_context * ctx) {
+    if (ctx->device->async_use_transfer_queue) {
+        return ggml_vk_get_transfer_ctx(ctx);
+    }
+    return ggml_vk_get_compute_ctx(ctx);
+}
+
+static std::vector<vk::BufferCopy> ggml_vk_build_copy_slices(size_t src_base,
+                                                             size_t dst_base,
+                                                             size_t size,
+                                                             size_t n_copies,
+                                                             size_t stride_tensor) {
+    if (size == stride_tensor) {
+        return {
+            { src_base, dst_base, size * n_copies }
+        };
+    }
+    std::vector<vk::BufferCopy> slices(n_copies);
+    for (size_t i = 0; i < n_copies; i++) {
+        slices[i].srcOffset = src_base + i * size;
+        slices[i].dstOffset = dst_base + i * stride_tensor;
+        slices[i].size      = size;
+    }
+    return slices;
+}
+
 static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset,
                                                 size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     VK_LOG_DEBUG("ggml_backend_vk_set_tensor_2d_async(" << size << ", " << n_copies << ")");
@@ -17447,39 +17504,78 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
 
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
 
-    vk_context cpy_ctx;
-
-    if (ctx->device->async_use_transfer_queue) {
-        cpy_ctx = ggml_vk_get_transfer_ctx(ctx);
-    } else {
-        cpy_ctx = ggml_vk_get_compute_ctx(ctx);
-    }
-
     vk_buffer buf = buf_ctx->dev_buffer;
-
     auto dst_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
 
+    // Optional ReBAR direct memcpy fast-path when destination is host-coherent VRAM and backend is idle.
+    if (ggml_vk_rebar_direct_copy_enabled() && ctx->device->rebar && buf->ptr != nullptr) {
+        const vk::MemoryPropertyFlags rebar_flags = vk::MemoryPropertyFlagBits::eDeviceLocal |
+                                                    vk::MemoryPropertyFlagBits::eHostVisible |
+                                                    vk::MemoryPropertyFlagBits::eHostCoherent;
+        const bool dst_host_coherent = (buf->memory_property_flags & rebar_flags) == rebar_flags;
+        const bool transfer_idle     = !ctx->device->async_use_transfer_queue ||
+                                   ctx->transfer_semaphore_last_submitted == ctx->transfer_semaphore.value;
+        const bool backend_idle = ctx->compute_ctx.expired() && ctx->transfer_ctx.expired() && !ctx->submit_pending &&
+                                  !ctx->almost_ready_fence_pending && ctx->async_staging_offset == 0 && transfer_idle;
+        if (dst_host_coherent && backend_idle) {
+            ggml_vk_buffer_write_2d(buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
+            return;
+        }
+    }
+
+    vk_context cpy_ctx = ggml_vk_get_cpy_ctx(ctx);
     bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
 
     if (!ret) {
         const size_t staging_size = size * n_copies;
+        const size_t ring_budget  = ggml_vk_async_staging_bytes();
+
+        if (ring_budget > 0 && staging_size <= ring_budget) {
+            if (ctx->async_staging == nullptr) {
+                ctx->async_staging = ggml_vk_create_buffer_check(
+                    ctx->device, ring_budget,
+                    vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+                    vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent |
+                        vk::MemoryPropertyFlagBits::eHostCached);
+                ctx->async_staging_size   = ring_budget;
+                ctx->async_staging_offset = 0;
+            }
+
+            const size_t aligned_size = ggml_vk_align_size(staging_size, 256);
+            if (ctx->async_staging_offset + aligned_size > ctx->async_staging_size) {
+                ggml_vk_synchronize(ctx);
+                cpy_ctx = ggml_vk_get_cpy_ctx(ctx);
+            }
+
+            const size_t ring_offset = ctx->async_staging_offset;
+            ctx->async_staging_offset += aligned_size;
+
+            // Stage eagerly into host-coherent DMA memory so callers can reuse source pointers immediately.
+            if (size == stride_data) {
+                memcpy((uint8_t *) ctx->async_staging->ptr + ring_offset, data, staging_size);
+            } else {
+                for (size_t i = 0; i < n_copies; i++) {
+                    memcpy((uint8_t *) ctx->async_staging->ptr + ring_offset + i * size,
+                           (const uint8_t *) data + i * stride_data, size);
+                }
+            }
+
+            std::vector<vk::BufferCopy> slices =
+                ggml_vk_build_copy_slices(ring_offset, dst_offset, size, n_copies, stride_tensor);
+            ggml_vk_sync_buffers(nullptr, cpy_ctx);
+            cpy_ctx->s->buffer->buf.copyBuffer(ctx->async_staging->buffer, buf->buffer, slices);
+            return;
+        }
+
+        if (ctx->async_staging_offset > 0) {
+            ggml_vk_synchronize(ctx);
+            cpy_ctx = ggml_vk_get_cpy_ctx(ctx);
+        }
+
         ggml_vk_ensure_sync_staging_buffer(ctx, staging_size);
         ggml_vk_sync_buffers(nullptr, cpy_ctx);
 
-        std::vector<vk::BufferCopy> slices(1);
-        if (size == stride_tensor) {
-            slices[0].srcOffset = 0;
-            slices[0].dstOffset = dst_offset;
-            slices[0].size = staging_size;
-        } else {
-            slices.resize(n_copies);
-            for (size_t i = 0; i < n_copies; i++) {
-                slices[i].srcOffset = i * size;
-                slices[i].dstOffset = dst_offset + i * stride_tensor;
-                slices[i].size = size;
-            }
-        }
-
+        std::vector<vk::BufferCopy> slices = ggml_vk_build_copy_slices(0, dst_offset, size, n_copies, stride_tensor);
         cpy_ctx->s->buffer->buf.copyBuffer(ctx->sync_staging->buffer, buf->buffer, slices);
 
         if (size == stride_data) {
@@ -17700,6 +17796,8 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         }
         ctx->compute_ctx.reset();
     }
+
+    ctx->async_staging_offset = 0;
 }
 
 static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
