@@ -1275,6 +1275,45 @@ void ggml_vk_wait_events(vk_context& ctx, std::vector<vk::Event>&& events) {
     );
 }
 
+static bool ggml_vk_rdna2_fa_opt_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_VK_RDNA2_FA_OPT");
+        if (env == nullptr || env[0] == '\0') {
+            return true;
+        }
+        return std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+static bool ggml_vk_rdna2_fa_use_exp2() {
+    static const bool enabled = []() {
+        if (!ggml_vk_rdna2_fa_opt_enabled()) {
+            return false;
+        }
+        const char * env = std::getenv("GGML_VK_RDNA2_FA_USE_EXP2");
+        if (env == nullptr || env[0] == '\0') {
+            return true;
+        }
+        return std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+static bool ggml_vk_rdna2_mmv_opt_enabled(const vk_device & device) {
+    if (device->vendor_id != VK_VENDOR_ID_AMD || device->architecture != AMD_RDNA2 || device->uma) {
+        return false;
+    }
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_VK_RDNA2_MMV_OPT");
+        if (env == nullptr || env[0] == '\0') {
+            return true;
+        }
+        return std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type k_type, ggml_type v_type, bool f32acc, bool kv_rows) {
 
     vk_fa_tuning_params result{};
@@ -1366,6 +1405,37 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
             // Here low-batch FA with large head size is affected.
             // n_rows < 4 switch because workgroup size switches from 128 to 256 there.
             result.limit_occupancy_shmem = (n_rows < 4 ? 14 : 26) * 1024 / 4 / 4;
+        }
+    }
+
+    // On discrete AMD RDNA scalar path (HSK=HSV in {64, 128, 256}), Wave32 with Q in registers eliminates VGPR scratch spills and avoids Wave64 occupancy throttling.
+    if (ggml_vk_rdna2_fa_opt_enabled() && device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != AMD_GCN &&
+        !device->uma && device->subgroup_size_control && device->subgroup_min_size <= 32 && hsv == hsk &&
+        ((k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16) ||
+         (k_type == GGML_TYPE_Q8_0 && v_type == GGML_TYPE_Q8_0))) {
+        if (n_rows >= 64 && (hsk == 64 || hsk == 128)) {
+            result.subgroup_size         = 32;
+            result.row_split             = 2;
+            result.workgroup_size        = 64;
+            result.block_rows            = 16;
+            result.block_cols            = 32;
+            result.d_split               = hsk / 16;
+            result.shmem_staging         = 0;
+            result.limit_occupancy_shmem = 0;
+            result.q_in_regs             = true;
+            return result;
+        }
+        if (n_rows >= 16 && hsk == 256) {
+            result.subgroup_size         = 32;
+            result.row_split             = 4;
+            result.workgroup_size        = 128;
+            result.block_rows            = 8;
+            result.block_cols            = 32;
+            result.d_split               = 16;
+            result.shmem_staging         = 0;
+            result.limit_occupancy_shmem = 0;
+            result.q_in_regs             = true;
+            return result;
         }
     }
 
@@ -1533,22 +1603,22 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
 static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
 // cm1 and cm2: with split-K, each workgroup takes every k_num-th KV block instead of a contiguous range
 static constexpr uint32_t FA_FLAG_KV_INTERLEAVE = 1024;
+// scalar only: use exp2(x * LOG2E) softmax scaling and V prefetch (PR #34153 / SPEC-05)
+static constexpr uint32_t FA_FLAG_USE_EXP2      = 2048;
+static constexpr uint32_t FA_FLAG_V_PREFETCH    = 4096;
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
                                                   uint32_t bias_bins, uint32_t gqa_tok) {
     const bool old_amd_windows = device->vendor_id == VK_VENDOR_ID_AMD && device->driver_id == vk::DriverId::eAmdProprietary &&
                                  (device->architecture == AMD_GCN || device->architecture == AMD_RDNA1 || device->architecture == AMD_RDNA2);
+    const bool use_exp2   = params.path == FA_SCALAR && !use_logit_softcap && ggml_vk_rdna2_fa_use_exp2();
+    const bool v_prefetch = params.path == FA_SCALAR && params.q_in_regs;
 
-    uint32_t flags = (use_mask_opt      ? 1 : 0) |
-                     (use_mask          ? 2 : 0) |
-                     (use_logit_softcap ? 4 : 0) |
-                     (old_amd_windows   ? 8 : 0) |
-                     (use_sparse        ? 16 : 0) |
-                     (params.q_in_regs  ? 32 : 0) |
-                     (params.flip       ? 64 : 0) |
-                     (params.flip_direct ? 128 : 0) |
-                     (use_kv_rows       ? 512 : 0);
+    uint32_t flags = (use_mask_opt ? 1 : 0) | (use_mask ? 2 : 0) | (use_logit_softcap ? 4 : 0) |
+                     (old_amd_windows ? 8 : 0) | (use_sparse ? 16 : 0) | (params.q_in_regs ? 32 : 0) |
+                     (params.flip ? 64 : 0) | (params.flip_direct ? 128 : 0) | (use_kv_rows ? 512 : 0) |
+                     (use_exp2 ? FA_FLAG_USE_EXP2 : 0) | (v_prefetch ? FA_FLAG_V_PREFETCH : 0);
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 
@@ -3617,14 +3687,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         rm_stdq = 2;
         rm_stdq_int = 2;
     }
+    const bool rdna2_mmv_opt = ggml_vk_rdna2_mmv_opt_enabled(device);
     const bool is_rdna3_or_4 = device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
-    // RDNA3/4 and NVIDIA except pre-Turing: use 4 rows for MUL_MAT_ID MMVQ.
+    // RDNA2/3/4 and NVIDIA except pre-Turing: use 4 rows for MUL_MAT_ID MMVQ.
     auto const &rm_id = [&](uint32_t rows) {
         if (device->vendor_id == VK_VENDOR_ID_NVIDIA &&
             device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) {
             return 4u;
         }
-        return is_rdna3_or_4 ? 4u : rows;
+        if (is_rdna3_or_4 || rdna2_mmv_opt) {
+            return 4u;
+        }
+        return rows;
     };
     uint32_t rm_iq = 2 * rm_kq;
 
@@ -3636,7 +3710,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // Ensure a subgroup size >= 16 is available
     const bool use_subgroups16 = use_subgroups && subgroup_min_size_16 && !is_imagination_proprietary;
 
-    const uint32_t subgroup_size = (device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control && device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16) ? 16 : device->subgroup_size;
+    const bool     rdna2_wave32    = rdna2_mmv_opt && device->subgroup_size_control && device->subgroup_min_size <= 32;
+    const uint32_t subgroup_size   = (device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control &&
+                                    device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16) ?
+                                         16 :
+                                         (rdna2_wave32 ? 32u : device->subgroup_size);
     const uint32_t subgroup_size16 = std::max(subgroup_size, 16u);
 
     const uint32_t force_subgroup_size = use_subgroups ? subgroup_size : 0;
@@ -3724,7 +3802,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_F8_E4M3][i],   "mul_mat_vec_f8_e4m3_f16_f32",   FP8_DMMV_LEN(arr_dmmv_f8_e4m3_f16_f32, reduc16), FP8_DMMV_DATA(arr_dmmv_f8_e4m3_f16_f32, reduc16), "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
 
             if (device->integer_dot_product) {
-                const uint32_t subgroup_size_int = (device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control) ? device->subgroup_min_size : device->subgroup_size;
+                const uint32_t subgroup_size_int =
+                    (device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control) ?
+                        device->subgroup_min_size :
+                        (rdna2_wave32 ? 32u : device->subgroup_size);
                 const uint32_t wg_size_subgroup_int = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size_int : (subgroup_size_int * 4);
 
                 const struct {
@@ -3798,7 +3879,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_F8_E4M3],   "mul_mat_vec_id_f8_e4m3_f32",   FP8_DMMV_LEN(arr_dmmv_id_f8_e4m3_f32_f32, reduc16), FP8_DMMV_DATA(arr_dmmv_id_f8_e4m3_f32_f32, reduc16), "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
 
         if (device->integer_dot_product) {
-            const uint32_t subgroup_size_int = (device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control) ? device->subgroup_min_size : device->subgroup_size;
+            const uint32_t subgroup_size_int =
+                (device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control) ?
+                    device->subgroup_min_size :
+                    (rdna2_wave32 ? 32u : device->subgroup_size);
             const uint32_t wg_size_subgroup_int = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size_int : (subgroup_size_int * 4);
 
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_Q2_0], "mul_mat_vec_id_q2_0_q8_1_f32", arr_dmmv_id_q2_0_q8_1_f32_len[reduc], arr_dmmv_id_q2_0_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(2*rm_kq_int), 1, 1}, {wg_size_subgroup_int, rm_id(2*rm_kq_int)}, 1, true, use_subgroups, subgroup_size_int);
@@ -9864,24 +9948,46 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         }
     }
 
-    // Loop over the batch dimension
-    for (uint32_t expert_i1 = 0; expert_i1 < nei1; ++expert_i1) {
-        const vk_mat_vec_id_push_constants pc = {
-            (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
-            stride_batch_x, stride_batch_y, (uint32_t)(ne20 * ne21),
-            fusion_flags,
-            (uint32_t)nei0, (uint32_t)ne11, expert_i1, ids_offset + expert_i1 * nbi1
-        };
+    const uint32_t max_groups_y    = ctx->device->properties.limits.maxComputeWorkGroupCount[1];
+    const bool     single_dispatch = ggml_vk_rdna2_mmv_opt_enabled(ctx->device) && nei1 > 1 && ids_offset == 0 &&
+                                 (uint64_t) nei0 * (uint64_t) nei1 <= max_groups_y &&
+                                 (fusion_flags & (MAT_VEC_FUSION_FLAGS_SCALE0 | MAT_VEC_FUSION_FLAGS_SCALE1)) == 0;
+
+    if (single_dispatch) {
+        const vk_mat_vec_id_push_constants pc = { (uint32_t) ne00,          (uint32_t) ne10, (uint32_t) ne10,
+                                                  (uint32_t) ne01,          stride_batch_x,  stride_batch_y,
+                                                  (uint32_t) (ne20 * ne21), fusion_flags,    (uint32_t) nei0,
+                                                  (uint32_t) ne11,          0xFFFFFFFFu,     nbi1 };
         ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
-            {
-                d_X,
-                d_Y,
-                d_D,
-                d_F0,
-                d_F1,
-                d_ids,
-            },
-            pc, { groups_x, (uint32_t)nei0, groups_z });
+                                  {
+                                      d_X,
+                                      d_Y,
+                                      d_D,
+                                      d_F0,
+                                      d_F1,
+                                      d_ids,
+                                  },
+                                  pc, { groups_x, (uint32_t) (nei0 * nei1), groups_z });
+    } else {
+        // Loop over the batch dimension
+        for (uint32_t expert_i1 = 0; expert_i1 < nei1; ++expert_i1) {
+            const vk_mat_vec_id_push_constants pc = { (uint32_t) ne00,          (uint32_t) ne10,
+                                                      (uint32_t) ne10,          (uint32_t) ne01,
+                                                      stride_batch_x,           stride_batch_y,
+                                                      (uint32_t) (ne20 * ne21), fusion_flags,
+                                                      (uint32_t) nei0,          (uint32_t) ne11,
+                                                      expert_i1,                ids_offset + expert_i1 * nbi1 };
+            ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
+                                      {
+                                          d_X,
+                                          d_Y,
+                                          d_D,
+                                          d_F0,
+                                          d_F1,
+                                          d_ids,
+                                      },
+                                      pc, { groups_x, (uint32_t) nei0, groups_z });
+        }
     }
 
     if (x_non_contig) {
