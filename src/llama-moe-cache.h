@@ -85,6 +85,9 @@ public:
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
+    // read-only query matching copy_experts: returns the number of consecutive cached experts starting at e up to last (0 if e is not cached)
+    int64_t cached_run_len(ggml_backend_t backend, const ggml_tensor * w, int64_t e, int64_t last) const;
+
     // for large batches: queue an upload of size bytes at offset of the host experts w to the copy dst of w with direct I/O
     // returns false if direct I/O is not used for w
     bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);

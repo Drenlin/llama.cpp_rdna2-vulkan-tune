@@ -3409,6 +3409,17 @@ ggml_status llama_context::graph_compute(
     return status;
 }
 
+static int llama_moe_prefill_upload_first_mode() {
+    static const int mode = []() -> int {
+        const char * val = std::getenv("LLAMA_MOE_PREFILL_UPLOAD_FIRST");
+        if (val == nullptr || val[0] == '\0') {
+            return 0;
+        }
+        return std::atoi(val);
+    }();
+    return mode;
+}
+
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
 
@@ -3441,6 +3452,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
 
+    const int upload_first_mode = llama_moe_prefill_upload_first_mode();
+    bool synced_ids = false;
+
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
         ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
@@ -3456,6 +3470,60 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
 
         st.ids = ids;
+        synced_ids = true;
+    }
+
+    // mode 2: synchronize before host uploads on up/down tensors so ReBAR direct copy stays idle-eligible
+    if (upload_first_mode == 2 && !synced_ids) {
+        ggml_backend_synchronize(backend);
+    }
+
+    if (upload_first_mode != 0 && lctx->moe_cache) {
+        // 2-pass ordering: perform all uncached host uploads before any device-to-device copy_experts opens compute_ctx
+        std::vector<std::pair<int64_t, int64_t>> cached_runs;
+        for (int64_t first = 0; first < n_expert; ) {
+            if (!st.used[first]) {
+                first++;
+                continue;
+            }
+            int64_t last = first;
+            while (last + 1 < n_expert && st.used[last + 1]) {
+                last++;
+            }
+
+            int64_t next = first;
+            for (int64_t e = first; e <= last; ) {
+                const int64_t n = lctx->moe_cache->cached_run_len(backend, src, e, last);
+                if (n == 0) {
+                    e++;
+                    continue;
+                }
+                if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
+                    ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+                }
+                cached_runs.emplace_back(e, last);
+                e   += n;
+                next = e;
+            }
+
+            const size_t offset  = next*expert_size;
+            const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
+            const size_t size    = (last + 1 - next)*expert_size + padding;
+            if (size > 0 && !lctx->moe_cache->upload_experts(src, dst, offset, size)) {
+                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            }
+
+            first = last + 1;
+        }
+
+        lctx->moe_cache->flush_uploads(backend);
+
+        for (const auto & run : cached_runs) {
+            const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, run.first, run.second);
+            GGML_ASSERT(n > 0);
+        }
+
+        return true;
     }
 
     // group consecutive experts and copy them together

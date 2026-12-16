@@ -1913,6 +1913,31 @@ struct llama_moe_cache::impl {
         return b.scales[kind];
     }
 
+    int64_t cached_run_len(ggml_backend_t backend, const ggml_tensor * w, int64_t e, int64_t last) const {
+        const auto it = bindings.find(w);
+        if (it == bindings.end()) {
+            return 0;
+        }
+        const binding & b = it->second;
+        const group & g = groups[layers[b.il].ig];
+        if (is_borrowed(layers[b.il].ig) || backend != devices[g.id].backend) {
+            return 0;
+        }
+        if (g.dev.dev_newer) {
+            return 0;
+        }
+
+        const int32_t * slots = g.lru.slot_map[b.il];
+        if (slots == nullptr || slots[e] >= g.n_slots) {
+            return 0;
+        }
+        int64_t n = 1;
+        while (e + n <= last && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
+            n++;
+        }
+        return n;
+    }
+
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
         const auto it = bindings.find(w);
         if (it == bindings.end()) {
@@ -2570,6 +2595,10 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
     return pimpl->copy_experts(backend, w, dst, e, last);
+}
+
+int64_t llama_moe_cache::cached_run_len(ggml_backend_t backend, const ggml_tensor * w, int64_t e, int64_t last) const {
+    return pimpl->cached_run_len(backend, w, e, last);
 }
 
 bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
