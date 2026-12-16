@@ -1343,6 +1343,52 @@ static bool ggml_vk_rdna2_mmv_opt_enabled(const vk_device & device) {
     return enabled;
 }
 
+static int32_t ggml_vk_v_dither_mode() {
+    static const int32_t mode = []() {
+        const char * env = std::getenv("GGML_VK_V_DITHER_MODE");
+        if (env == nullptr || env[0] == '\0') {
+            return 0;
+        }
+        const int v = std::atoi(env);
+        return (v >= 0 && v <= 4) ? v : 0;
+    }();
+    return mode;
+}
+
+static int32_t ggml_vk_v_sim_bits() {
+    static const int32_t bits = []() {
+        const char * env = std::getenv("GGML_VK_V_SIM_BITS");
+        if (env == nullptr || env[0] == '\0') {
+            return 0;
+        }
+        const int v = std::atoi(env);
+        return (v == 2 || v == 3) ? v : 0;
+    }();
+    return bits;
+}
+
+static int32_t ggml_vk_v_dither_param3(const ggml_tensor * dst) {
+    const int32_t dither_mode = ggml_vk_v_dither_mode();
+    const int32_t sim_bits    = ggml_vk_v_sim_bits();
+    if (dither_mode == 0 && sim_bits == 0) {
+        return 0;
+    }
+    const ggml_tensor * base = dst;
+    while (base->view_src != nullptr) {
+        base = base->view_src;
+    }
+    const char * name = base->name;
+    if (name == nullptr || std::strncmp(name, "cache_", 6) != 0) {
+        return 0;
+    }
+    const char * v_pos = std::strstr(name + 6, "v_l");
+    if (v_pos == nullptr) {
+        return 0;
+    }
+    const int32_t layer_id = std::atoi(v_pos + 3) & 0xFF;
+    return (dither_mode & 0x7) | ((sim_bits & 0x7) << 3) | (layer_id << 8);
+}
+
 static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type k_type, ggml_type v_type, bool f32acc, bool kv_rows) {
 
     vk_fa_tuning_params result{};
@@ -14826,7 +14872,7 @@ void ggml_vk_set_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const g
         (uint32_t)src1->ne[0], (uint32_t)src1->ne[1], (uint32_t)src1->ne[2],(uint32_t)src1->ne[3], (uint32_t)src1->nb[0] / src1_type_size, (uint32_t)src1->nb[1] / src1_type_size, (uint32_t)src1->nb[2] / src1_type_size, (uint32_t)src1->nb[3] / src1_type_size,
         (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], (uint32_t) dst->ne[2],(uint32_t) dst->ne[3], (uint32_t) dst->nb[0] /  dst_type_size, (uint32_t) dst->nb[1] /  dst_type_size, (uint32_t) dst->nb[2] /  dst_type_size, (uint32_t) dst->nb[3] /  dst_type_size,
         0,
-        0.0f, 0.0f, 0,
+        0.0f, 0.0f, ggml_vk_v_dither_param3(dst),
     });
 }
 
