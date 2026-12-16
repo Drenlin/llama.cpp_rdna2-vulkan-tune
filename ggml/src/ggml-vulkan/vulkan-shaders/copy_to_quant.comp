@@ -23,13 +23,44 @@ layout (binding = 2) writeonly buffer Q {A_TYPE data_q[];};
 #define DATA_I_SWIZZLE
 #endif
 
+const uint WEYL_PHI = 0x9E3779B9u;
+const uint R2_A1    = 0xC13FA9A9u;
+const uint R2_A2    = 0x91E10DA5u;
+
+uint hash_u32(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15u;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float v_dither_u01(uint mode, uint token_pos, uint chan, uint layer_id) {
+    if (mode == 0u || token_pos < 4u) {
+        return 0.5;
+    }
+    if (mode == 1u) {
+        uint h = hash_u32(token_pos ^ (chan * 0x9E3779B9u) ^ (layer_id * 0x85EBCA6Bu));
+        return float(h >> 8u) * (1.0 / 16777216.0);
+    }
+    if (mode == 2u) {
+        uint seed  = hash_u32((layer_id << 10u) ^ chan);
+        uint phase = seed + token_pos * WEYL_PHI;
+        return float(phase >> 8u) * (1.0 / 16777216.0);
+    }
+    uint seed  = hash_u32(layer_id);
+    uint phase = seed + token_pos * R2_A1 + chan * R2_A2;
+    return float(phase >> 8u) * (1.0 / 16777216.0);
+}
+
 #else
 #include "generic_unary_head.glsl"
 layout (binding = 1) writeonly buffer Q {A_TYPE data_q[];};
 #endif
 
 #if defined(DATA_A_Q4_0)
-void quantize(uint dst_idx, uint src_idx)
+void quantize(uint dst_idx, uint src_idx, uint token_pos, uint chan_base)
 {
     float amax = 0.0;
     float vmax = 0.0;
@@ -46,6 +77,26 @@ void quantize(uint dst_idx, uint src_idx)
     const float id = (d != 0.0) ? 1.0/d : 0.0;
 
     data_q[dst_idx].d = float16_t(d);
+
+#if defined(SET_ROWS)
+    const uint dither_mode = uint(p.param3) & 0x7u;
+    if (dither_mode != 0u) {
+        const uint layer_id = (uint(p.param3) >> 8u) & 0xFFu;
+        [[unroll]] for (int j = 0; j < QUANT_K_Q4_0/2; ++j) {
+            const float x0 = float(data_s[src_idx + 0              + j])*id;
+            const float x1 = float(data_s[src_idx + QUANT_K_Q4_0/2 + j])*id;
+
+            const float u0 = v_dither_u01(dither_mode, token_pos, chan_base + uint(j), layer_id);
+            const float u1 = v_dither_u01(dither_mode, token_pos, chan_base + uint(QUANT_K_Q4_0/2 + j), layer_id);
+
+            const uint xi0 = uint(clamp(int(floor(x0 + 8.0 + u0)), 0, 15));
+            const uint xi1 = uint(clamp(int(floor(x1 + 8.0 + u1)), 0, 15));
+
+            data_q[dst_idx].qs[j]  = uint8_t(xi0 | (xi1 << 4));
+        }
+        return;
+    }
+#endif
 
     [[unroll]] for (int j = 0; j < QUANT_K_Q4_0/2; ++j) {
         const float x0 = float(data_s[src_idx + 0              + j])*id;
@@ -161,8 +212,44 @@ void quantize(uint dst_idx, uint src_idx)
 #endif
 
 #if defined(DATA_A_Q8_0)
-void quantize(uint dst_idx, uint src_idx)
+void quantize(uint dst_idx, uint src_idx, uint token_pos, uint chan_base)
 {
+#if defined(SET_ROWS)
+    const uint sim_bits = (uint(p.param3) >> 3u) & 0x7u;
+    if (sim_bits == 2u || sim_bits == 3u) {
+        const uint dither_mode = uint(p.param3) & 0x7u;
+        const uint layer_id    = (uint(p.param3) >> 8u) & 0xFFu;
+
+        float amax_s = 0.0;
+        float vmax_s = 0.0;
+        [[unroll]] for (int j = 0; j < QUANT_K_Q8_0; ++j) {
+            const float v = float(data_s[src_idx + j]);
+            if (amax_s < abs(v)) {
+                amax_s = abs(v);
+                vmax_s = v;
+            }
+        }
+
+        const float half_r = float(1u << (sim_bits - 1u));
+        const int   max_q  = int((1u << sim_bits) - 1u);
+        const float d_sim  = vmax_s / -half_r;
+        const float id_sim = (d_sim != 0.0) ? 1.0 / d_sim : 0.0;
+
+        const float d8  = amax_s / ((1 << 7) - 1);
+        const float id8 = (d8 != 0.0) ? 1.0 / d8 : 0.0;
+        data_q[dst_idx].d = float16_t(d8);
+
+        [[unroll]] for (int j = 0; j < QUANT_K_Q8_0; ++j) {
+            const float x = float(data_s[src_idx + j]) * id_sim;
+            const float u = v_dither_u01(dither_mode, token_pos, chan_base + uint(j), layer_id);
+            const int   q = clamp(int(floor(x + half_r + u)), 0, max_q);
+            const float rv = (float(q) - half_r) * d_sim;
+            data_q[dst_idx].qs[j] = int8_t(round(rv * id8));
+        }
+        return;
+    }
+#endif
+
     float amax = 0.0; // absolute max
 
     [[unroll]] for (int j = 0; j < QUANT_K_Q8_0; j++) {
@@ -325,7 +412,11 @@ void main() {
     uint src0_idx = src0_idx(i00, i01, i02, i03) + get_aoffset();
     uint dst_idx = dst_idx(i00 / QUANT_K, i1, i02, i03) + get_doffset();
 
+#if defined(DATA_A_Q4_0) || defined(DATA_A_Q8_0)
+    quantize(dst_idx, src0_idx, i1, i00);
+#else
     quantize(dst_idx, src0_idx);
+#endif
 }
 
 #else
@@ -344,7 +435,11 @@ void main() {
     uint dst_idx = dst_idx_quant(idx, QUANT_K);
     uint src_idx = get_aoffset() + src0_idx(idx);
 
+#if defined(DATA_A_Q4_0) || defined(DATA_A_Q8_0)
+    quantize(dst_idx, src_idx, 0u, 0u);
+#else
     quantize(dst_idx, src_idx);
+#endif
 }
 
 #endif
