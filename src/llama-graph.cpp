@@ -1819,6 +1819,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
         // the MoE cache banks in the compute buffer must be the first tensors of the graph
         if (moe_cache) {
             moe_cache->build_borrow(*this, params.gtype != LLM_GRAPH_TYPE_ENCODER);
+        } else if (params.moe_cache_borrow) {
+            params.moe_cache_borrow->build_borrow(*this, params.gtype != LLM_GRAPH_TYPE_ENCODER, /*reserve_only=*/true);
         }
     }
 

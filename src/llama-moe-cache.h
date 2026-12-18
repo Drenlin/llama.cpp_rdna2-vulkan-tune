@@ -118,6 +118,9 @@ public:
     // the same for one device of a model, before a cache exists: 0 also if the device cannot lend its compute buffer (see borrow_backends)
     static uint32_t borrow_n_tokens(const llama_model & model, ggml_backend_dev_t dev);
 
+    // true if LLAMA_MOE_CACHE_BORROW_VK=1 is set to allow borrowing on bounded-chunk backends (e.g. Vulkan)
+    static bool borrow_vk_enabled();
+
     // the devices that can lend their compute buffer
     std::vector<ggml_backend_t> borrow_backends() const;
 
@@ -133,7 +136,8 @@ public:
     void borrow_invalidate();
 
     // add the banks to the graph of a small ubatch (decoder: not an encoder graph)
-    void build_borrow(const llm_graph_context & g, bool decoder) const;
+    // when reserve_only is true (sched_child sharing parent compute buffers), reserve offset 0 without mutating bank state
+    void build_borrow(const llm_graph_context & g, bool decoder, bool reserve_only = false) const;
 
     llama_test_moe_cache_borrow_info borrow_info(ggml_backend_dev_t dev) const;
 
