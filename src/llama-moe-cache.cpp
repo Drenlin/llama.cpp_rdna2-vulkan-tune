@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -41,7 +42,430 @@
 #include <io.h>
 #endif
 
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#    include <immintrin.h>
+#    include <intrin.h>
+#    define LLAMA_MOE_EVICT_CAN_AVX2  1
+#    define LLAMA_MOE_EVICT_AVX2_ATTR __declspec(noinline)
+#elif defined(__x86_64__) || defined(__i386__)
+#    include <immintrin.h>
+#    define LLAMA_MOE_EVICT_CAN_AVX2  1
+#    define LLAMA_MOE_EVICT_AVX2_ATTR __attribute__((target("avx2,fma"), noinline))
+#else
+#    define LLAMA_MOE_EVICT_CAN_AVX2 0
+#endif
+
 namespace {
+
+static bool moe_cache_cpu_has_avx2() {
+#if LLAMA_MOE_EVICT_CAN_AVX2
+#    if defined(_MSC_VER)
+    int info[4] = { 0, 0, 0, 0 };
+    __cpuid(info, 0);
+    if (info[0] < 7) {
+        return false;
+    }
+    __cpuid(info, 1);
+    const bool osxsave = (info[2] & (1 << 27)) != 0;
+    const bool avx     = (info[2] & (1 << 28)) != 0;
+    const bool fma     = (info[2] & (1 << 12)) != 0;
+    if (!osxsave || !avx || !fma) {
+        return false;
+    }
+    const unsigned long long xcr0 = _xgetbv(0);
+    if ((xcr0 & 0x6ull) != 0x6ull) {
+        return false;
+    }
+    __cpuidex(info, 7, 0);
+    return (info[1] & (1 << 5)) != 0;
+#    else
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#    endif
+#else
+    return false;
+#endif
+}
+
+// SPEC-10 Stage B: context-aware per-layer EMA(h_L) future-reuse predictor (MQEW v2, lin_i8)
+struct moe_cache_evict {
+    struct mqew_header {
+        char     magic[4];
+        uint32_t version;
+        uint32_t arch_code;
+        uint32_t n_layers;
+        uint32_t n_embd;
+        uint32_t d_hid;
+        uint32_t n_experts;
+        uint32_t scan_w;
+        uint32_t stride_r;
+        float    beta;
+        float    alpha;
+    };
+    static_assert(sizeof(mqew_header) == 44, "MQEW v2 header must be 44 bytes");
+
+    bool    enabled             = false;
+    bool    use_avx2            = false;
+    bool    profile             = false;
+    bool    ema_any_active      = false;
+    bool    warned_no_h_in      = false;
+    int32_t n_layers            = 0;
+    int32_t n_embd              = 0;
+    int32_t n_experts           = 0;
+    int32_t scan_w              = 0;
+    int32_t refresh_every       = 4;
+    int32_t first_tracked_layer = -1;
+    float   beta                = 0.90f;
+    float   alpha               = 64.0f;
+
+    // 32-byte aligned weight_i8[n_layers * n_experts * n_embd]
+    std::vector<uint8_t> weight_storage;
+    int8_t *             weight_i8 = nullptr;
+    std::vector<float>   scale_f32; // [n_layers * n_experts]
+    std::vector<float>   bias_f32;  // [n_layers * n_experts]
+
+    // per-layer EMA state
+    std::vector<float>    ema_h;           // [n_layers * n_embd]
+    std::vector<uint8_t>  ema_initialized; // [n_layers]
+    std::vector<int64_t>  ema_last_clock;  // [n_layers]
+    std::vector<uint64_t> layer_step;      // [n_layers]
+
+    // precomputed 1 / (1 + alpha * p_ctx) for all model layers (layers >= n_layers stay 1.0f)
+    std::vector<float> inv_p_ctx; // [model_n_layers * n_experts]
+
+    // scratch buffers for last-token readback and quantized input
+    std::vector<float>   h_last_f32; // [n_embd]
+    std::vector<uint8_t> x_i16_storage;
+    int16_t *            x_i16 = nullptr; // 32-byte aligned [n_embd]
+
+    // counters and optional high-resolution wall timers
+    uint64_t n_matvec     = 0;
+    uint64_t n_victim     = 0;
+    uint64_t n_decode_tok = 0;
+    uint64_t n_ema_resets = 0;
+    uint64_t matvec_ns    = 0;
+    uint64_t victim_ns    = 0;
+
+    static void * align32(uint8_t * p) {
+        const uintptr_t addr = (uintptr_t) p;
+        return (void *) ((addr + 31u) & ~(uintptr_t) 31u);
+    }
+
+    bool load(const char * path, int32_t model_n_layers, int32_t model_n_embd, int32_t model_n_experts) {
+        enabled = false;
+        if (path == nullptr || *path == '\0') {
+            return false;
+        }
+        FILE * f = fopen(path, "rb");
+        if (f == nullptr) {
+            LLAMA_LOG_WARN("llama_moe_cache: LLAMA_MOE_CACHE_EVICT_WEIGHTS failed to open '%s', falling back to stock ClassLRU\n",
+                           path);
+            return false;
+        }
+        mqew_header hdr = {};
+        if (fread(&hdr, sizeof(hdr), 1, f) != 1) {
+            LLAMA_LOG_WARN("llama_moe_cache: MQEW header read failed for '%s', falling back to stock ClassLRU\n", path);
+            fclose(f);
+            return false;
+        }
+        if (std::memcmp(hdr.magic, "MQEW", 4) != 0 || hdr.version != 2 || hdr.arch_code != 1) {
+            LLAMA_LOG_WARN("llama_moe_cache: unsupported MQEW file '%s' (version=%u arch=%u), falling back to stock ClassLRU\n",
+                           path, hdr.version, hdr.arch_code);
+            fclose(f);
+            return false;
+        }
+        if (hdr.n_layers == 0 || (int32_t) hdr.n_layers > model_n_layers ||
+            (int32_t) hdr.n_embd != model_n_embd || (int32_t) hdr.n_experts != model_n_experts) {
+            LLAMA_LOG_WARN("llama_moe_cache: MQEW shape mismatch for '%s' (got L=%u D=%u E=%u, model L=%d D=%d E=%d), falling back to stock ClassLRU\n",
+                           path, hdr.n_layers, hdr.n_embd, hdr.n_experts, model_n_layers, model_n_embd, model_n_experts);
+            fclose(f);
+            return false;
+        }
+
+        const size_t   w_layer_bytes = (size_t) hdr.n_experts * (size_t) hdr.n_embd;
+        const size_t   sb_bytes      = (size_t) hdr.n_experts * sizeof(uint16_t);
+        const uint64_t expected_size = (uint64_t) sizeof(mqew_header) +
+                                       (uint64_t) hdr.n_layers * ((uint64_t) w_layer_bytes + 2ull * (uint64_t) sb_bytes);
+#ifdef _WIN32
+        _fseeki64(f, 0, SEEK_END);
+        const int64_t actual_size = _ftelli64(f);
+        _fseeki64(f, (int64_t) sizeof(mqew_header), SEEK_SET);
+#else
+        fseeko(f, 0, SEEK_END);
+        const int64_t actual_size = (int64_t) ftello(f);
+        fseeko(f, (off_t) sizeof(mqew_header), SEEK_SET);
+#endif
+        if (actual_size < 0 || (uint64_t) actual_size != expected_size) {
+            LLAMA_LOG_WARN("llama_moe_cache: MQEW size mismatch for '%s' (got %lld B, expected %llu B), falling back to stock ClassLRU\n",
+                           path, (long long) actual_size, (unsigned long long) expected_size);
+            fclose(f);
+            return false;
+        }
+
+        n_layers      = (int32_t) hdr.n_layers;
+        n_embd        = (int32_t) hdr.n_embd;
+        n_experts     = (int32_t) hdr.n_experts;
+        scan_w        = (int32_t) hdr.scan_w;
+        refresh_every = std::clamp((int32_t) hdr.stride_r, 1, 32);
+        beta          = std::clamp(hdr.beta, 0.0f, 0.9999f);
+        alpha         = std::max(0.0f, hdr.alpha);
+
+        if (const char * env = std::getenv("LLAMA_MOE_CACHE_EVICT_ALPHA"); env != nullptr && *env != '\0') {
+            alpha = std::max(0.0f, std::strtof(env, nullptr));
+        }
+        if (const char * env = std::getenv("LLAMA_MOE_CACHE_EVICT_SCAN"); env != nullptr && *env != '\0') {
+            scan_w = std::max(0, std::atoi(env));
+        }
+        if (const char * env = std::getenv("LLAMA_MOE_CACHE_EVICT_REFRESH"); env != nullptr && *env != '\0') {
+            refresh_every = std::clamp(std::atoi(env), 1, 32);
+        }
+        if (const char * env = std::getenv("LLAMA_MOE_CACHE_EVICT_PROFILE"); env != nullptr && *env != '\0') {
+            profile = std::atoi(env) != 0;
+        }
+
+        const size_t total_w = (size_t) n_layers * w_layer_bytes;
+        weight_storage.resize(total_w + 32);
+        weight_i8 = (int8_t *) align32(weight_storage.data());
+        scale_f32.resize((size_t) n_layers * (size_t) n_experts);
+        bias_f32.resize((size_t) n_layers * (size_t) n_experts);
+
+        std::vector<uint16_t> tmp_f16((size_t) n_experts);
+        const auto * f16_traits = ggml_get_type_traits(GGML_TYPE_F16);
+        for (int32_t il = 0; il < n_layers; ++il) {
+            int8_t * dst_w = weight_i8 + (size_t) il * w_layer_bytes;
+            float *  dst_s = scale_f32.data() + (size_t) il * (size_t) n_experts;
+            float *  dst_b = bias_f32.data() + (size_t) il * (size_t) n_experts;
+            if (fread(dst_w, 1, w_layer_bytes, f) != w_layer_bytes ||
+                fread(tmp_f16.data(), sizeof(uint16_t), (size_t) n_experts, f) != (size_t) n_experts) {
+                LLAMA_LOG_WARN("llama_moe_cache: MQEW payload read failed at layer %d, falling back to stock ClassLRU\n", il);
+                fclose(f);
+                weight_storage.clear();
+                weight_i8 = nullptr;
+                return false;
+            }
+            f16_traits->to_float(tmp_f16.data(), dst_s, n_experts);
+            if (fread(tmp_f16.data(), sizeof(uint16_t), (size_t) n_experts, f) != (size_t) n_experts) {
+                LLAMA_LOG_WARN("llama_moe_cache: MQEW bias read failed at layer %d, falling back to stock ClassLRU\n", il);
+                fclose(f);
+                weight_storage.clear();
+                weight_i8 = nullptr;
+                return false;
+            }
+            f16_traits->to_float(tmp_f16.data(), dst_b, n_experts);
+        }
+        fclose(f);
+
+        ema_h.assign((size_t) n_layers * (size_t) n_embd, 0.0f);
+        ema_initialized.assign((size_t) n_layers, 0);
+        ema_last_clock.assign((size_t) n_layers, 0);
+        layer_step.assign((size_t) n_layers, 0);
+        inv_p_ctx.assign((size_t) model_n_layers * (size_t) n_experts, 1.0f);
+        h_last_f32.assign((size_t) n_embd, 0.0f);
+        x_i16_storage.resize((size_t) n_embd * sizeof(int16_t) + 32);
+        x_i16 = (int16_t *) align32(x_i16_storage.data());
+
+        use_avx2 = moe_cache_cpu_has_avx2() && (n_embd % 32 == 0) && (n_experts % 4 == 0);
+        enabled  = true;
+
+        LLAMA_LOG_INFO("llama_moe_cache: loaded SPEC-10 MQEW v2 (lin_i8) from %s (%.2f MiB, L=%d, D=%d, E=%d, beta=%.2f, alpha=%.1f, W=%d, R=%d, avx2=%d, profile=%d)\n",
+                       path, actual_size / 1024.0 / 1024.0, n_layers, n_embd, n_experts, beta, alpha, scan_w,
+                       refresh_every, use_avx2 ? 1 : 0, profile ? 1 : 0);
+        return true;
+    }
+
+    bool should_refresh(int32_t il) const {
+        if (!enabled || il < 0 || il >= n_layers) {
+            return false;
+        }
+        return ema_initialized[il] == 0 || ((layer_step[il] + (uint64_t) il) % (uint64_t) refresh_every == 0);
+    }
+
+    void reset_ema() {
+        if (!enabled || !ema_any_active) {
+            return;
+        }
+        std::fill(ema_initialized.begin(), ema_initialized.end(), 0);
+        std::fill(ema_last_clock.begin(), ema_last_clock.end(), 0);
+        std::fill(inv_p_ctx.begin(), inv_p_ctx.end(), 1.0f);
+        ema_any_active = false;
+        n_ema_resets++;
+    }
+
+#if LLAMA_MOE_EVICT_CAN_AVX2
+    static LLAMA_MOE_EVICT_AVX2_ATTR float ema_update_and_amax_avx2(float * ema, const float * h_last, int32_t n_embd,
+                                                                    bool init, float beta_eff) {
+        const __m256 v_sign = _mm256_set1_ps(-0.0f);
+        __m256       v_amax = _mm256_setzero_ps();
+        if (init) {
+            for (int32_t d = 0; d < n_embd; d += 8) {
+                const __m256 vh = _mm256_loadu_ps(h_last + d);
+                _mm256_storeu_ps(ema + d, vh);
+                v_amax = _mm256_max_ps(v_amax, _mm256_andnot_ps(v_sign, vh));
+            }
+        } else {
+            const __m256 v_beta = _mm256_set1_ps(beta_eff);
+            const __m256 v_om_b = _mm256_set1_ps(1.0f - beta_eff);
+            for (int32_t d = 0; d < n_embd; d += 8) {
+                const __m256 ve  = _mm256_loadu_ps(ema + d);
+                const __m256 vh  = _mm256_loadu_ps(h_last + d);
+                const __m256 res = _mm256_fmadd_ps(v_beta, ve, _mm256_mul_ps(v_om_b, vh));
+                _mm256_storeu_ps(ema + d, res);
+                v_amax = _mm256_max_ps(v_amax, _mm256_andnot_ps(v_sign, res));
+            }
+        }
+        const __m128 hi = _mm256_extractf128_ps(v_amax, 1);
+        const __m128 lo = _mm256_castps256_ps128(v_amax);
+        __m128       m  = _mm_max_ps(lo, hi);
+        m               = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        m               = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+        return _mm_cvtss_f32(m);
+    }
+
+    static LLAMA_MOE_EVICT_AVX2_ATTR void quantize_x_i16_avx2(const float * ema, int16_t * dst, int32_t n_embd,
+                                                              float inv_scale) {
+        const __m256  v_inv = _mm256_set1_ps(inv_scale);
+        const __m256i v_min = _mm256_set1_epi16(-127);
+        const __m256i v_max = _mm256_set1_epi16(127);
+        for (int32_t d = 0; d < n_embd; d += 16) {
+            const __m256i q0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(ema + d), v_inv));
+            const __m256i q1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(ema + d + 8), v_inv));
+            __m256i       p  = _mm256_packs_epi32(q0, q1);
+            p                = _mm256_permute4x64_epi64(p, 0xD8);
+            p                = _mm256_max_epi16(v_min, _mm256_min_epi16(v_max, p));
+            _mm256_store_si256((__m256i *) (dst + d), p);
+        }
+    }
+
+    static LLAMA_MOE_EVICT_AVX2_ATTR void gemv_lin_i8_avx2(const int8_t * w, const int16_t * x, const float * w_scale,
+                                                           const float * bias, float x_scale, float alpha,
+                                                           int32_t n_experts, int32_t n_embd, float * inv_p_out) {
+        auto hsum_epi32 = [](__m256i v) -> int32_t {
+            const __m128i lo = _mm256_castsi256_si128(v);
+            const __m128i hi = _mm256_extracti128_si256(v, 1);
+            __m128i       s  = _mm_add_epi32(lo, hi);
+            s                = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+            s                = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+            return _mm_cvtsi128_si32(s);
+        };
+
+        for (int32_t e = 0; e < n_experts; e += 4) {
+            const int8_t * w0 = w + (size_t) (e + 0) * (size_t) n_embd;
+            const int8_t * w1 = w + (size_t) (e + 1) * (size_t) n_embd;
+            const int8_t * w2 = w + (size_t) (e + 2) * (size_t) n_embd;
+            const int8_t * w3 = w + (size_t) (e + 3) * (size_t) n_embd;
+
+            __m256i acc0 = _mm256_setzero_si256();
+            __m256i acc1 = _mm256_setzero_si256();
+            __m256i acc2 = _mm256_setzero_si256();
+            __m256i acc3 = _mm256_setzero_si256();
+
+            for (int32_t k = 0; k < n_embd; k += 16) {
+                const __m256i vx = _mm256_load_si256((const __m256i *) (x + k));
+
+                const __m256i vw0 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (w0 + k)));
+                acc0              = _mm256_add_epi32(acc0, _mm256_madd_epi16(vw0, vx));
+
+                const __m256i vw1 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (w1 + k)));
+                acc1              = _mm256_add_epi32(acc1, _mm256_madd_epi16(vw1, vx));
+
+                const __m256i vw2 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (w2 + k)));
+                acc2              = _mm256_add_epi32(acc2, _mm256_madd_epi16(vw2, vx));
+
+                const __m256i vw3 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (w3 + k)));
+                acc3              = _mm256_add_epi32(acc3, _mm256_madd_epi16(vw3, vx));
+            }
+
+            const int32_t dots[4] = { hsum_epi32(acc0), hsum_epi32(acc1), hsum_epi32(acc2), hsum_epi32(acc3) };
+            for (int r = 0; r < 4; ++r) {
+                const int32_t idx   = e + r;
+                const float   logit = (float) dots[r] * (w_scale[idx] * x_scale) + bias[idx];
+                const float   p_ctx = 1.0f / (1.0f + std::exp(-logit));
+                inv_p_out[idx]      = alpha > 0.0f ? (1.0f / (1.0f + alpha * p_ctx)) : 1.0f;
+            }
+        }
+    }
+#endif
+
+    void update_layer(int32_t il, const float * h_last, int64_t cur_clock) {
+        using steady_clock = std::chrono::steady_clock;
+        steady_clock::time_point t0;
+        if (profile) {
+            t0 = steady_clock::now();
+        }
+
+        float *    ema     = ema_h.data() + (size_t) il * (size_t) n_embd;
+        const bool is_init = ema_initialized[il] == 0;
+        float      beta_eff = beta;
+        if (!is_init) {
+            const int64_t dt = std::max<int64_t>(1, cur_clock - ema_last_clock[il]);
+            beta_eff         = std::pow(beta, (float) dt);
+        }
+        ema_initialized[il] = 1;
+        ema_last_clock[il]  = cur_clock;
+        ema_any_active      = true;
+
+        float amax = 0.0f;
+#if LLAMA_MOE_EVICT_CAN_AVX2
+        if (use_avx2) {
+            amax = ema_update_and_amax_avx2(ema, h_last, n_embd, is_init, beta_eff);
+        } else
+#endif
+        {
+            if (is_init) {
+                for (int32_t d = 0; d < n_embd; ++d) {
+                    ema[d] = h_last[d];
+                    amax   = std::max(amax, std::fabs(ema[d]));
+                }
+            } else {
+                const float om_b = 1.0f - beta_eff;
+                for (int32_t d = 0; d < n_embd; ++d) {
+                    ema[d] = beta_eff * ema[d] + om_b * h_last[d];
+                    amax   = std::max(amax, std::fabs(ema[d]));
+                }
+            }
+        }
+
+        float *       inv_p   = inv_p_ctx.data() + (size_t) il * (size_t) n_experts;
+        const float * w_scale = scale_f32.data() + (size_t) il * (size_t) n_experts;
+        const float * w_bias  = bias_f32.data() + (size_t) il * (size_t) n_experts;
+
+        if (amax <= 0.0f || !std::isfinite(amax)) {
+            for (int32_t e = 0; e < n_experts; ++e) {
+                const float p_ctx = 1.0f / (1.0f + std::exp(-w_bias[e]));
+                inv_p[e]          = alpha > 0.0f ? (1.0f / (1.0f + alpha * p_ctx)) : 1.0f;
+            }
+        } else {
+            const float    x_scale   = amax / 127.0f;
+            const float    inv_scale = 127.0f / amax;
+            const int8_t * w_lay     = weight_i8 + (size_t) il * (size_t) n_experts * (size_t) n_embd;
+#if LLAMA_MOE_EVICT_CAN_AVX2
+            if (use_avx2) {
+                quantize_x_i16_avx2(ema, x_i16, n_embd, inv_scale);
+                gemv_lin_i8_avx2(w_lay, x_i16, w_scale, w_bias, x_scale, alpha, n_experts, n_embd, inv_p);
+            } else
+#endif
+            {
+                for (int32_t d = 0; d < n_embd; ++d) {
+                    x_i16[d] = (int16_t) std::clamp((int) std::lround(ema[d] * inv_scale), -127, 127);
+                }
+                for (int32_t e = 0; e < n_experts; ++e) {
+                    const int8_t * w_row = w_lay + (size_t) e * (size_t) n_embd;
+                    int32_t        dot   = 0;
+                    for (int32_t d = 0; d < n_embd; ++d) {
+                        dot += (int32_t) w_row[d] * (int32_t) x_i16[d];
+                    }
+                    const float logit = (float) dot * (w_scale[e] * x_scale) + w_bias[e];
+                    const float p_ctx = 1.0f / (1.0f + std::exp(-logit));
+                    inv_p[e]          = alpha > 0.0f ? (1.0f / (1.0f + alpha * p_ctx)) : 1.0f;
+                }
+            }
+        }
+
+        n_matvec++;
+        if (profile) {
+            matvec_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(steady_clock::now() - t0).count();
+        }
+    }
+};
 
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
 // slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
@@ -80,6 +504,38 @@ struct moe_cache_lru {
     std::vector<int32_t> misses;
     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
 
+    // SPEC-10 Stage B contiguous per-slot metadata for SIMD full-pool and bounded victim scan
+    bool                 evict_enabled   = false;
+    bool                 evict_avx2      = false;
+    int32_t              evict_scan_w    = 0;
+    const float *        evict_inv_p     = nullptr;
+    uint64_t *           evict_victim_ns = nullptr;
+    uint64_t *           evict_n_victim  = nullptr;
+    std::vector<int32_t> slot_layer;    // [n_slots]
+    std::vector<int32_t> slot_expert;   // [n_slots]
+    std::vector<int32_t> slot_last_use; // [n_slots]
+    std::vector<float>   slot_scale;    // [n_slots] ldexp(1.0f, -list_of[s]) * inv_p_ctx[key_of[s]]
+    std::vector<int32_t> clock_i32;     // [n_layer] scratch for AVX2 gather
+
+    void attach_evict(moe_cache_evict * ev) {
+        if (ev == nullptr || !ev->enabled) {
+            evict_enabled   = false;
+            evict_avx2      = false;
+            evict_scan_w    = 0;
+            evict_inv_p     = nullptr;
+            evict_victim_ns = nullptr;
+            evict_n_victim  = nullptr;
+            return;
+        }
+        evict_enabled   = true;
+        evict_avx2      = ev->use_avx2;
+        evict_scan_w    = ev->scan_w;
+        evict_inv_p     = ev->inv_p_ctx.data();
+        evict_victim_ns = ev->profile ? &ev->victim_ns : nullptr;
+        evict_n_victim  = &ev->n_victim;
+        sync_all_slots();
+    }
+
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
         this->n_expert = n_expert;
@@ -87,6 +543,7 @@ struct moe_cache_lru {
         crf.assign((size_t) n_layer*n_expert, 0.0f);
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
+        clock_i32.assign(n_layer, 0);
         seen.assign(n_expert, 0);
         reset_slots(n_slots);
     }
@@ -111,6 +568,53 @@ struct moe_cache_lru {
         tail[0] = n_slots - 1;
         list_of.assign(n_slots, 0);
         n_filled = 0;
+        slot_layer.assign(n_slots, -1);
+        slot_expert.assign(n_slots, -1);
+        slot_last_use.assign(n_slots, 0);
+        slot_scale.assign(n_slots, 0.0f);
+    }
+
+    void update_slot_scale(int32_t s) {
+        const int32_t key = key_of[s];
+        if (key < 0) {
+            slot_scale[s] = 0.0f;
+        } else {
+            slot_scale[s] = std::ldexp(1.0f, -(int) list_of[s]) * (evict_inv_p != nullptr ? evict_inv_p[key] : 1.0f);
+        }
+    }
+
+    void sync_layer_scales(int32_t il) {
+        if (!evict_enabled || il < 0 || il >= (int32_t) slot_map.size()) {
+            return;
+        }
+        const int32_t * slots = slot_map[il];
+        if (slots == nullptr) {
+            return;
+        }
+        const float * inv_p = evict_inv_p + (size_t) il * (size_t) n_expert;
+        for (int32_t e = 0; e < n_expert; ++e) {
+            const int32_t s = slots[e];
+            if (s < n_slots) {
+                slot_scale[s] = std::ldexp(1.0f, -(int) list_of[s]) * inv_p[e];
+            }
+        }
+    }
+
+    void sync_all_slots() {
+        for (int32_t s = 0; s < n_slots; ++s) {
+            const int32_t key = key_of[s];
+            if (key < 0) {
+                slot_layer[s]    = -1;
+                slot_expert[s]   = -1;
+                slot_last_use[s] = 0;
+                slot_scale[s]    = 0.0f;
+            } else {
+                slot_layer[s]    = key_layer(key);
+                slot_expert[s]   = key_expert(key);
+                slot_last_use[s] = (int32_t) last_use[key];
+                update_slot_scale(s);
+            }
+        }
     }
 
     // move slot s to the most recently used end of list c
@@ -211,7 +715,146 @@ struct moe_cache_lru {
         return -1;
     }
 
-    int32_t victim(int32_t il) const {
+#if LLAMA_MOE_EVICT_CAN_AVX2
+    static LLAMA_MOE_EVICT_AVX2_ATTR int32_t victim_full_pool_avx2(int32_t il, int32_t n_slots, const int32_t * clk32,
+                                                                   const int32_t * s_layer, const int32_t * s_expert,
+                                                                   const int32_t * s_last_use, const float * s_scale,
+                                                                   const uint32_t * seen_ptr, uint32_t sgen) {
+        __m256        v_best_score = _mm256_set1_ps(-1.0f);
+        __m256i       v_best_idx   = _mm256_set1_epi32(-1);
+        __m256i       v_idx        = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        const __m256i v_eight      = _mm256_set1_epi32(8);
+        const __m256  v_neg1       = _mm256_set1_ps(-1.0f);
+        const __m256i v_il         = _mm256_set1_epi32(il);
+        const __m256i v_sgen       = _mm256_set1_epi32((int32_t) sgen);
+
+        int32_t s = 0;
+        for (; s + 8 <= n_slots; s += 8) {
+            const __m256i v_lay   = _mm256_loadu_si256((const __m256i *) (s_layer + s));
+            const __m256i v_lu    = _mm256_loadu_si256((const __m256i *) (s_last_use + s));
+            const __m256  v_scale = _mm256_loadu_ps(s_scale + s);
+            const __m256i v_clk   = _mm256_i32gather_epi32(clk32, v_lay, 4);
+            const __m256  v_age   = _mm256_cvtepi32_ps(_mm256_sub_epi32(v_clk, v_lu));
+            __m256        v_score = _mm256_mul_ps(v_age, v_scale);
+
+            const __m256i v_is_il = _mm256_cmpeq_epi32(v_lay, v_il);
+            if (_mm256_movemask_epi8(v_is_il) != 0) {
+                const __m256i v_exp  = _mm256_loadu_si256((const __m256i *) (s_expert + s));
+                const __m256i v_seen = _mm256_i32gather_epi32((const int32_t *) seen_ptr, v_exp, 4);
+                const __m256i v_skip = _mm256_and_si256(v_is_il, _mm256_cmpeq_epi32(v_seen, v_sgen));
+                v_score              = _mm256_blendv_ps(v_score, v_neg1, _mm256_castsi256_ps(v_skip));
+            }
+
+            const __m256 v_gt = _mm256_cmp_ps(v_score, v_best_score, _CMP_GT_OQ);
+            v_best_score      = _mm256_blendv_ps(v_best_score, v_score, v_gt);
+            v_best_idx        = _mm256_blendv_epi8(v_best_idx, v_idx, _mm256_castps_si256(v_gt));
+            v_idx             = _mm256_add_epi32(v_idx, v_eight);
+        }
+
+        alignas(32) float   lanes_score[8];
+        alignas(32) int32_t lanes_idx[8];
+        _mm256_store_ps(lanes_score, v_best_score);
+        _mm256_store_si256((__m256i *) lanes_idx, v_best_idx);
+
+        int32_t res       = -1;
+        float   res_score = -1.0f;
+        for (int i = 0; i < 8; ++i) {
+            if (lanes_idx[i] >= 0 && (lanes_score[i] > res_score || (lanes_score[i] == res_score && lanes_idx[i] < res))) {
+                res       = lanes_idx[i];
+                res_score = lanes_score[i];
+            }
+        }
+
+        for (; s < n_slots; ++s) {
+            if (s_layer[s] == il && seen_ptr[s_expert[s]] == sgen) {
+                continue;
+            }
+            const float score = (float) (clk32[s_layer[s]] - s_last_use[s]) * s_scale[s];
+            if (score > res_score) {
+                res       = s;
+                res_score = score;
+            }
+        }
+        return res;
+    }
+#endif
+
+    int32_t victim_evict(int32_t il) {
+        if (n_filled < n_slots && head[0] >= 0 && key_of[head[0]] < 0) {
+            return head[0];
+        }
+
+        using steady_clock = std::chrono::steady_clock;
+        steady_clock::time_point t0;
+        if (evict_victim_ns != nullptr) {
+            t0 = steady_clock::now();
+        }
+
+        int32_t res = -1;
+        if (evict_scan_w == 0) {
+            for (size_t i = 0; i < clock.size(); ++i) {
+                clock_i32[i] = (int32_t) clock[i];
+            }
+#if LLAMA_MOE_EVICT_CAN_AVX2
+            if (evict_avx2) {
+                res = victim_full_pool_avx2(il, n_slots, clock_i32.data(), slot_layer.data(), slot_expert.data(),
+                                            slot_last_use.data(), slot_scale.data(), seen.data(), seen_gen);
+            } else
+#endif
+            {
+                float res_score = -1.0f;
+                for (int32_t s = 0; s < n_slots; ++s) {
+                    if (slot_layer[s] == il && seen[slot_expert[s]] == seen_gen) {
+                        continue;
+                    }
+                    const float score = (float) (clock_i32[slot_layer[s]] - slot_last_use[s]) * slot_scale[s];
+                    if (score > res_score) {
+                        res       = s;
+                        res_score = score;
+                    }
+                }
+            }
+        } else {
+            float res_score = -1.0f;
+            for (int c = 0; c < n_class; ++c) {
+                int32_t scanned = 0;
+                for (int32_t s = head[c]; s >= 0 && scanned < evict_scan_w; s = next[s]) {
+                    const int32_t key = key_of[s];
+                    if (key < 0) {
+                        res = s;
+                        c   = n_class;
+                        break;
+                    }
+                    if (slot_layer[s] == il && seen[slot_expert[s]] == seen_gen) {
+                        continue;
+                    }
+                    scanned++;
+                    const float score = (float) (clock[slot_layer[s]] - last_use[key]) * slot_scale[s];
+                    if (score > res_score) {
+                        res       = s;
+                        res_score = score;
+                    }
+                }
+            }
+        }
+
+        if (evict_n_victim != nullptr) {
+            (*evict_n_victim)++;
+        }
+        if (evict_victim_ns != nullptr) {
+            *evict_victim_ns +=
+                (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(steady_clock::now() - t0).count();
+        }
+        if (res < 0) {
+            GGML_ABORT("no MoE cache victim");
+        }
+        return res;
+    }
+
+    int32_t victim(int32_t il) {
+        if (evict_enabled) {
+            return victim_evict(il);
+        }
         int32_t res = -1;
         double res_score = -1.0;
         for (int c = 0; c < n_class; ++c) {
@@ -276,7 +919,12 @@ struct moe_cache_lru {
             const int32_t key = make_key(il, e);
             use(il, key);
             if (slots[e] < n_slots) {
-                move(slots[e], class_of(key));
+                const int32_t s = slots[e];
+                move(s, class_of(key));
+                if (evict_enabled) {
+                    slot_last_use[s] = (int32_t) clock[il];
+                    update_slot_scale(s);
+                }
                 n_hit++;
             } else {
                 misses.push_back(e);
@@ -341,6 +989,12 @@ struct moe_cache_lru {
             key_of[s] = key;
             slots[e]  = s;
             move(s, class_of(key));
+            if (evict_enabled) {
+                slot_layer[s]    = il;
+                slot_expert[s]   = e;
+                slot_last_use[s] = (int32_t) clock[il];
+                update_slot_scale(s);
+            }
             fills.push_back({ e, s });
         }
         clock[il] += n_tokens;
@@ -1094,6 +1748,9 @@ struct llama_moe_cache::impl {
     size_t                htrace_tokens  = 0;
     bool                  htrace_warned  = false;
 
+    // SPEC-10 Stage B: context-aware EMA(h_L) eviction head
+    moe_cache_evict evict;
+
     // slot maps in host memory
     ggml_context_ptr ctx_host;
     ggml_backend_buffer_ptr buf_host;
@@ -1300,12 +1957,15 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("%s: recording MCH1 int8 hidden-state + routing trace to %s (n_embd=%d)\n", __func__, path,
                            n_embd);
         }
+        if (const char * path = getenv("LLAMA_MOE_CACHE_EVICT_WEIGHTS"); path != nullptr && *path != '\0') {
+            evict.load(path, (int32_t) model.layers.size(), n_embd, (int32_t) model.hparams.n_expert);
+        }
         // small ubatches look up and fill the cache within the graph (see build_lookup), but not with a CPU share (the CPU needs the misses)
         // or Hadamard-folded experts, and the trace needs the selected experts on the host
         // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
-        const bool   in_graph     = n_zero == 0 && trace == nullptr && htrace == nullptr && model.hdmd.rot.empty() &&
-                              (env_in_graph == nullptr || atoi(env_in_graph) != 0);
+        const bool   in_graph     = n_zero == 0 && trace == nullptr && htrace == nullptr && !evict.enabled &&
+                              model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
 
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
@@ -1326,6 +1986,7 @@ struct llama_moe_cache::impl {
                 continue;
             }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
+            g.lru.attach_evict(&evict);
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
@@ -1962,6 +2623,9 @@ struct llama_moe_cache::impl {
             p += moe_cache_lru::n_class;
         }
         lru.n_filled = *p;
+        if (lru.evict_enabled) {
+            lru.sync_all_slots();
+        }
 
         // the lookups within the graph are of small ubatches
         size_t expert_bytes = 0;
@@ -2119,7 +2783,20 @@ struct llama_moe_cache::impl {
         return n;
     }
 
+    void reset_evict_ema() {
+        if (!evict.enabled || !evict.ema_any_active) {
+            return;
+        }
+        evict.reset_ema();
+        for (group & g : groups) {
+            g.lru.sync_all_slots();
+        }
+    }
+
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
+        if (evict.ema_any_active) {
+            reset_evict_ema();
+        }
         const auto it = bindings.find(w);
         if (it == bindings.end()) {
             return 0;
@@ -2207,17 +2884,30 @@ struct llama_moe_cache::impl {
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
 
-        const ggml_tensor * h_in = nullptr;
-        if (htrace != nullptr) {
+        const bool          do_evict_refresh = evict.enabled && n_tokens <= max_in_graph && evict.should_refresh(il);
+        const ggml_tensor * h_in             = nullptr;
+        if (htrace != nullptr || do_evict_refresh) {
             h_in = find_moe_hidden_input(backend, lookup, graph, n_tokens);
-            if (h_in != nullptr) {
-                htrace_h_f32.resize((size_t) n_tokens * (size_t) n_embd);
-                ggml_backend_tensor_get_async(backend, h_in, htrace_h_f32.data(), 0,
-                                              htrace_h_f32.size() * sizeof(float));
-            } else if (!htrace_warned) {
-                LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_HTRACE could not locate pre-MoE hidden input for layer %d\n",
-                               __func__, il);
-                htrace_warned = true;
+            if (htrace != nullptr) {
+                if (h_in != nullptr) {
+                    htrace_h_f32.resize((size_t) n_tokens * (size_t) n_embd);
+                    ggml_backend_tensor_get_async(backend, h_in, htrace_h_f32.data(), 0,
+                                                  htrace_h_f32.size() * sizeof(float));
+                } else if (!htrace_warned) {
+                    LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_HTRACE could not locate pre-MoE hidden input for layer %d\n",
+                                   __func__, il);
+                    htrace_warned = true;
+                }
+            } else if (do_evict_refresh) {
+                if (h_in != nullptr) {
+                    const size_t last_offs = (size_t) (n_tokens - 1) * (size_t) n_embd * sizeof(float);
+                    ggml_backend_tensor_get_async(backend, h_in, evict.h_last_f32.data(), last_offs,
+                                                  (size_t) n_embd * sizeof(float));
+                } else if (!evict.warned_no_h_in) {
+                    LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_EVICT could not locate pre-MoE hidden input for layer %d\n",
+                                   __func__, il);
+                    evict.warned_no_h_in = true;
+                }
             }
         }
 
@@ -2228,6 +2918,22 @@ struct llama_moe_cache::impl {
         }
         if (htrace != nullptr && h_in != nullptr) {
             write_htrace(il, n_tokens, n_used);
+        }
+        if (evict.enabled && n_tokens <= max_in_graph && il < evict.n_layers) {
+            if (do_evict_refresh && h_in != nullptr) {
+                const float * h_last = htrace != nullptr
+                    ? (htrace_h_f32.data() + (size_t) (n_tokens - 1) * (size_t) n_embd)
+                    : evict.h_last_f32.data();
+                evict.update_layer(il, h_last, g.lru.clock[il] + n_tokens);
+                g.lru.sync_layer_scales(il);
+            }
+            evict.layer_step[il]++;
+            if (evict.first_tracked_layer < 0) {
+                evict.first_tracked_layer = il;
+            }
+            if (il == evict.first_tracked_layer) {
+                evict.n_decode_tok += (uint64_t) n_tokens;
+            }
         }
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
@@ -2446,6 +3152,7 @@ struct llama_moe_cache::impl {
         // nothing is cached yet, else an eviction in the source could write the slot map of a moved layer (see plan)
         GGML_ASSERT(gs.lru.n_filled == 0 && !gs.dev.dev_newer);
         gb.lru.init(layers.size(), n_expert, gb.n_slots);
+        gb.lru.attach_evict(&evict);
 
         const int32_t ib = (int32_t) groups.size();
         groups.push_back(std::move(gb));
@@ -2559,6 +3266,9 @@ struct llama_moe_cache::impl {
             }
             const auto & db = inp.devs[id];
             if (db.banks.empty()) {
+                if (evict.ema_any_active) {
+                    reset_evict_ema();
+                }
                 if (b.buf != nullptr) {
                     // drain any in-flight host-to-device upload into the borrowed banks before a large ubatch overwrites them
                     ggml_backend_synchronize(devices[id].backend);
@@ -2657,6 +3367,22 @@ struct llama_moe_cache::impl {
             if (d.borrow.ig >= 0) {
                 LLAMA_LOG_INFO("llama_moe_cache: %s compute buffer: %zu layers, %d slots, filled %lld times\n", ggml_backend_buft_name(d.buft),
                     groups[d.borrow.ig].layers.size(), groups[d.borrow.ig].n_slots, (long long) d.n_fill);
+            }
+        }
+        if (evict.enabled) {
+            LLAMA_LOG_INFO("llama_moe_cache: evict (lin_i8): R=%d, W=%d, alpha=%.1f, beta=%.2f, avx2=%d, refreshes=%llu, victims=%llu, ema_resets=%llu\n",
+                evict.refresh_every, evict.scan_w, evict.alpha, evict.beta, evict.use_avx2 ? 1 : 0,
+                (unsigned long long) evict.n_matvec, (unsigned long long) evict.n_victim,
+                (unsigned long long) evict.n_ema_resets);
+            if (evict.profile && evict.n_decode_tok > 0) {
+                const double toks          = (double) evict.n_decode_tok;
+                const double matvec_us_tok = (double) evict.matvec_ns / 1000.0 / toks;
+                const double victim_us_tok = (double) evict.victim_ns / 1000.0 / toks;
+                const double matvec_us_c   = evict.n_matvec > 0 ? (double) evict.matvec_ns / 1000.0 / (double) evict.n_matvec : 0.0;
+                const double victim_us_m   = evict.n_victim > 0 ? (double) evict.victim_ns / 1000.0 / (double) evict.n_victim : 0.0;
+                LLAMA_LOG_INFO("llama_moe_cache: evict profile (%llu decode toks): matvec = %.2f us/tok (%.2f us/call), victim = %.2f us/tok (%.2f us/miss), total = %.2f us/tok\n",
+                    (unsigned long long) evict.n_decode_tok, matvec_us_tok, matvec_us_c, victim_us_tok, victim_us_m,
+                    matvec_us_tok + victim_us_tok);
             }
         }
     }
@@ -2896,6 +3622,7 @@ bool llama_moe_cache::borrow_active() const {
 }
 
 void llama_moe_cache::borrow_invalidate() {
+    pimpl->reset_evict_ema();
     for (auto & d : pimpl->devices) {
         d.borrow.buf     = nullptr;
         d.borrow.buf_gen = UINT64_MAX;
