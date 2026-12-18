@@ -1203,6 +1203,11 @@ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     return ggml_vbuffer_size(galloc->buffers[buffer_id]);
 }
 
+uint64_t ggml_gallocr_get_gen(ggml_gallocr_t galloc) {
+    GGML_ASSERT(galloc != NULL && galloc->pool != NULL);
+    return galloc->pool->gen;
+}
+
 // utils
 
 static struct ggml_tensor ** ggml_backend_alloc_ctx_tensors_from_buft_collect(
