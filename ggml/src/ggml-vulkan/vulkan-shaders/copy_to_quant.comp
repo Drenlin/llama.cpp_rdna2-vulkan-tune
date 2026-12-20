@@ -89,8 +89,8 @@ void quantize(uint dst_idx, uint src_idx, uint token_pos, uint chan_base)
     if (dither_mode != 0u) {
         const uint layer_id = (uint(p.param3) >> 8u) & 0xFFu;
         [[unroll]] for (int j = 0; j < QUANT_K_Q4_0/2; ++j) {
-            const float x0 = float(data_s[src_idx + 0              + j])*id;
-            const float x1 = float(data_s[src_idx + QUANT_K_Q4_0/2 + j])*id;
+            const float x0 = S_TO_FLOAT(data_s[src_idx + 0              + j])*id;
+            const float x1 = S_TO_FLOAT(data_s[src_idx + QUANT_K_Q4_0/2 + j])*id;
 
             const float u0 = v_dither_u01(dither_mode, token_pos, chan_base + uint(j), layer_id);
             const float u1 = v_dither_u01(dither_mode, token_pos, chan_base + uint(QUANT_K_Q4_0/2 + j), layer_id);
@@ -229,7 +229,7 @@ void quantize(uint dst_idx, uint src_idx, uint token_pos, uint chan_base)
         float amax_s = 0.0;
         float vmax_s = 0.0;
         [[unroll]] for (int j = 0; j < QUANT_K_Q8_0; ++j) {
-            const float v = float(data_s[src_idx + j]);
+            const float v = S_TO_FLOAT(data_s[src_idx + j]);
             if (amax_s < abs(v)) {
                 amax_s = abs(v);
                 vmax_s = v;
@@ -246,7 +246,7 @@ void quantize(uint dst_idx, uint src_idx, uint token_pos, uint chan_base)
         data_q[dst_idx].d = float16_t(d8);
 
         [[unroll]] for (int j = 0; j < QUANT_K_Q8_0; ++j) {
-            const float x = float(data_s[src_idx + j]) * id_sim;
+            const float x = S_TO_FLOAT(data_s[src_idx + j]) * id_sim;
             const float u = v_dither_u01(dither_mode, token_pos, chan_base + uint(j), layer_id);
             const int   q = clamp(int(floor(x + half_r + u)), 0, max_q);
             const float rv = (float(q) - half_r) * d_sim;
