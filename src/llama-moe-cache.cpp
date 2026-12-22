@@ -1193,9 +1193,11 @@ struct moe_cache_reader {
         size_t          elem_size = 0; // optional single-expert byte stride for Tier-2 RAM lookup
     };
 
-    static constexpr int32_t n_threads = 8;
-    static constexpr size_t  slot_size = 2ull*1024*1024; // per read
-    static constexpr int32_t n_slots   = 4*n_threads;    // per device, so that the reads run ahead of the uploads
+    static constexpr int32_t n_threads        = 8;
+    static constexpr size_t  slot_size        = 2ull*1024*1024; // per read
+    static constexpr int32_t n_slots          = 4*n_threads;    // per device, so that the reads run ahead of the uploads
+    static constexpr int32_t event_group_size = n_threads;      // batch 8 slots (16 MiB) per backend event to cut WDDM/Vulkan submits
+    static constexpr int32_t n_event_groups   = n_slots / event_group_size;
 
 #ifdef _WIN32
     using native_file = HANDLE; // opened for overlapped I/O, so that the reads of the threads run concurrently
@@ -1224,19 +1226,30 @@ struct moe_cache_reader {
         const uint8_t * src;
         size_t          skew;      // of src in buf
         size_t          n;         // bytes uploaded
-        bool            admit_ram; // admit into Tier-2 OS-RAM LRU after direct I/O read
+        uint8_t         admit_ram; // 0 = none, 1 = cold-fill only (no eviction), 2 = full LRU admit
+    };
+
+    struct ram_copy {
+        ggml_tensor   * dst;
+        size_t          dst_offs;
+        const uint8_t * src;
+        size_t          size;
     };
 
     struct slot {
-        uint8_t            * data;
-        ggml_backend_event_t event; // recorded after the upload from the slot, nullptr if the device has no events
+        uint8_t * data;
+    };
+
+    struct event_group {
+        ggml_backend_event_t event; // recorded after uploading the group of slots, nullptr if the device has no events
         bool                 busy;
     };
 
     struct stage {
         ggml_backend_buffer_ptr buf;
         std::vector<slot> slots;
-        size_t next = 0; // slot of the next piece
+        std::array<event_group, n_event_groups> groups = {};
+        size_t next = 0; // slot of the next piece (always a multiple of event_group_size)
     };
 
     std::vector<file> files;
@@ -1256,7 +1269,10 @@ struct moe_cache_reader {
     size_t ram_hits            = 0;
     size_t ram_misses          = 0;
     size_t ram_hit_bytes       = 0;
+    size_t ram_prefill_hits    = 0;
+    size_t ram_prefill_bytes   = 0;
     size_t ram_evictions       = 0;
+    std::vector<ram_copy> ram_copies;
     std::vector<std::unique_ptr<uint8_t[]>> ram_chunks;
     std::unordered_map<const uint8_t *, int32_t> ram_map;
     std::vector<const uint8_t *> ram_key;
@@ -1299,6 +1315,17 @@ struct moe_cache_reader {
         ram_head = s;
     }
 
+    void ram_push_back(int32_t s) {
+        ram_next[s] = -1;
+        ram_prev[s] = ram_tail;
+        if (ram_tail >= 0) {
+            ram_next[ram_tail] = s;
+        } else {
+            ram_head = s;
+        }
+        ram_tail = s;
+    }
+
     void ram_touch(int32_t s) {
         if (s != ram_head) {
             ram_unlink(s);
@@ -1336,7 +1363,7 @@ struct moe_cache_reader {
             __func__, (double) ram_max_slots * ram_slot_bytes / 1024.0 / 1024.0, ram_max_slots, ram_slot_bytes / 1024.0 / 1024.0);
     }
 
-    const uint8_t * ram_lookup(const uint8_t * src, size_t size) {
+    const uint8_t * ram_lookup(const uint8_t * src, size_t size, bool touch = true) {
         if (ram_max_slots <= 0 || size > ram_slot_bytes) {
             return nullptr;
         }
@@ -1348,13 +1375,18 @@ struct moe_cache_reader {
         if (ram_size[s] != size) {
             return nullptr;
         }
-        ram_touch(s);
-        ram_hits++;
-        ram_hit_bytes += size;
+        if (touch) {
+            ram_touch(s);
+            ram_hits++;
+            ram_hit_bytes += size;
+        } else {
+            ram_prefill_hits++;
+            ram_prefill_bytes += size;
+        }
         return ram_slot_ptr(s);
     }
 
-    void ram_insert(const uint8_t * src, const uint8_t * data, size_t size) {
+    void ram_insert(const uint8_t * src, const uint8_t * data, size_t size, bool allow_evict = true) {
         if (ram_max_slots <= 0 || size == 0 || size > ram_slot_bytes) {
             return;
         }
@@ -1362,12 +1394,16 @@ struct moe_cache_reader {
         if (it != ram_map.end()) {
             const int32_t s = it->second;
             if (ram_size[s] == size) {
-                ram_touch(s);
+                if (allow_evict) {
+                    ram_touch(s);
+                }
                 return;
             }
             std::memcpy(ram_slot_ptr(s), data, size);
             ram_size[s] = size;
-            ram_touch(s);
+            if (allow_evict) {
+                ram_touch(s);
+            }
             return;
         }
 
@@ -1384,14 +1420,15 @@ struct moe_cache_reader {
                 MEMORYSTATUSEX mst = {};
                 mst.dwLength       = sizeof(mst);
                 if (GlobalMemoryStatusEx(&mst)) {
-                    constexpr size_t min_reserve = 2048ull * 1024ull * 1024ull; // keep >= 2 GiB commit + physical RAM free
-                    if (mst.ullAvailPhys < chunk_bytes + min_reserve) {
+                    constexpr size_t min_phys_reserve   = 3072ull * 1024ull * 1024ull; // keep >= 3 GiB physical RAM free for mmproj/prompt-cache/OS
+                    constexpr size_t min_commit_reserve = 2048ull * 1024ull * 1024ull; // keep >= 2 GiB commit headroom
+                    if (mst.ullAvailPhys < chunk_bytes + min_phys_reserve) {
                         allow_alloc = false;
-                    } else if (mst.ullAvailPageFile < chunk_bytes + min_reserve) {
+                    } else if (mst.ullAvailPageFile < chunk_bytes + min_commit_reserve) {
                         // GlobalMemoryStatusEx reports the currently allocated pagefile, not its maximum size.
                         // When ample physical RAM is free, probe commit headroom atomically via VirtualAlloc so
                         // Windows can grow a dynamic pagefile while still guaranteeing >= 2 GiB commit headroom.
-                        void * probe = VirtualAlloc(nullptr, chunk_bytes + min_reserve, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                        void * probe = VirtualAlloc(nullptr, chunk_bytes + min_commit_reserve, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
                         if (probe != nullptr) {
                             VirtualFree(probe, 0, MEM_RELEASE);
                         } else {
@@ -1400,7 +1437,7 @@ struct moe_cache_reader {
                     }
                     if (!allow_alloc) {
                         LLAMA_LOG_INFO(
-                            "%s: Tier-2 RAM LRU capped at %d slots (%.2f MiB) to preserve >=2 GiB OS headroom "
+                            "%s: Tier-2 RAM LRU capped at %d slots (%.2f MiB) to preserve OS headroom "
                             "(avail commit=%.2f GiB, avail phys=%.2f GiB)\n",
                             __func__, ram_n_filled, (double) ram_n_filled * ram_slot_bytes / 1024.0 / 1024.0,
                             mst.ullAvailPageFile / 1024.0 / 1024.0 / 1024.0, mst.ullAvailPhys / 1024.0 / 1024.0 / 1024.0);
@@ -1428,6 +1465,9 @@ struct moe_cache_reader {
             }
         }
         if (s < 0) {
+            if (!allow_evict) {
+                return;
+            }
             // evict LRU slot that was not uploaded in the current or previous batch
             for (int32_t v = ram_tail; v >= 0; v = ram_prev[v]) {
                 if (ram_last_batch[v] + 1 < ram_batch_id) {
@@ -1448,9 +1488,13 @@ struct moe_cache_reader {
         std::memcpy(ram_slot_ptr(s), data, size);
         ram_key[s]        = src;
         ram_size[s]       = size;
-        ram_last_batch[s] = ram_batch_id;
+        ram_last_batch[s] = allow_evict ? ram_batch_id : 0;
         ram_map[src]      = s;
-        ram_push_front(s);
+        if (allow_evict) {
+            ram_push_front(s);
+        } else {
+            ram_push_back(s);
+        }
     }
 
     // the workers read pieces[n_taken, n_ready), the calling thread uploads them in order
@@ -1521,7 +1565,10 @@ struct moe_cache_reader {
             stage & st = stages[backend];
             st.buf = std::move(buf);
             for (int32_t i = 0; i < n_slots; ++i) {
-                st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
+                st.slots.push_back({ base + i*slot_size });
+            }
+            for (int32_t g = 0; g < n_event_groups; ++g) {
+                st.groups[g] = { ggml_backend_event_new(dev), false };
             }
         }
         for (int32_t i = 0; i < n_threads; ++i) {
@@ -1548,12 +1595,12 @@ struct moe_cache_reader {
         }
         // the backends may already be freed, the events belong to the devices
         for (auto & [backend, st] : stages) {
-            for (slot & s : st.slots) {
-                if (s.event) {
-                    if (s.busy) {
-                        ggml_backend_event_synchronize(s.event);
+            for (event_group & g : st.groups) {
+                if (g.event) {
+                    if (g.busy) {
+                        ggml_backend_event_synchronize(g.event);
                     }
-                    ggml_backend_event_free(s.event);
+                    ggml_backend_event_free(g.event);
                 }
             }
         }
@@ -1677,19 +1724,13 @@ struct moe_cache_reader {
 
         // the workers are idle between uploads
         pieces.clear();
-        auto queue_range = [&](ggml_tensor * dst, size_t dst_offs, const uint8_t * src, size_t sz, bool allow_admit) {
-            if (ram_max_slots > 0 && sz <= ram_slot_bytes) {
-                if (const uint8_t * cached = ram_lookup(src, sz)) {
-                    ggml_backend_tensor_set_async(backend, dst, cached, dst_offs, sz);
-                    return;
-                }
-                if (allow_admit) {
-                    ram_misses++;
-                }
-            }
+        ram_copies.clear();
+        size_t cold_budget = (!admit_ram && ram_max_slots > ram_n_filled) ? (size_t) (ram_max_slots - ram_n_filled) : 0;
+
+        auto queue_direct = [&](ggml_tensor * dst, size_t dst_offs, const uint8_t * src, size_t sz, uint8_t admit_mode) {
             const file * f = find(src, sz);
             if (f == nullptr) {
-                ggml_backend_tensor_set_async(backend, dst, src, dst_offs, sz);
+                ram_copies.push_back({ dst, dst_offs, src, sz });
                 return;
             }
             for (size_t done = 0; done < sz; ) {
@@ -1698,22 +1739,67 @@ struct moe_cache_reader {
                 const size_t n      = std::min(sz - done, slot_size - skew);
                 const size_t n_read = GGML_PAD(skew + n, f->align);
                 const size_t start  = offs - skew;
-                const bool   admit  = allow_admit && ram_max_slots > 0 && done == 0 && n == sz && sz <= ram_slot_bytes;
+                const uint8_t admit = (admit_mode != 0 && ram_max_slots > 0 && done == 0 && n == sz && sz <= ram_slot_bytes) ? admit_mode : 0;
                 pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, dst, dst_offs + done, src + done, skew, n, admit });
                 done += n;
             }
         };
 
         for (const range & r : ranges) {
-            if (ram_max_slots > 0 && r.elem_size > 0 && r.elem_size <= ram_slot_bytes && r.size > r.elem_size && r.size % r.elem_size == 0) {
-                for (size_t off = 0; off < r.size; off += r.elem_size) {
-                    queue_range(r.dst, r.offs + off, r.src + off, r.elem_size, admit_ram);
+            if (ram_max_slots > 0 && r.elem_size > 0 && r.elem_size <= ram_slot_bytes && r.size >= r.elem_size) {
+                size_t miss_start = 0;
+                bool   has_miss   = false;
+                size_t off        = 0;
+                for (; off + r.elem_size <= r.size; off += r.elem_size) {
+                    if (const uint8_t * cached = ram_lookup(r.src + off, r.elem_size, admit_ram)) {
+                        if (has_miss) {
+                            queue_direct(r.dst, r.offs + miss_start, r.src + miss_start, off - miss_start, 0);
+                            has_miss = false;
+                        }
+                        ram_copies.push_back({ r.dst, r.offs + off, cached, r.elem_size });
+                    } else if (admit_ram) {
+                        ram_misses++;
+                        queue_direct(r.dst, r.offs + off, r.src + off, r.elem_size, 2);
+                    } else if (cold_budget > 0) {
+                        if (has_miss) {
+                            queue_direct(r.dst, r.offs + miss_start, r.src + miss_start, off - miss_start, 0);
+                            has_miss = false;
+                        }
+                        cold_budget--;
+                        queue_direct(r.dst, r.offs + off, r.src + off, r.elem_size, 1);
+                    } else if (!has_miss) {
+                        miss_start = off;
+                        has_miss   = true;
+                    }
+                }
+                const size_t rem = r.size - off;
+                if (has_miss) {
+                    queue_direct(r.dst, r.offs + miss_start, r.src + miss_start, (off - miss_start) + rem, 0);
+                } else if (rem > 0) {
+                    queue_direct(r.dst, r.offs + off, r.src + off, rem, 0);
                 }
             } else {
-                queue_range(r.dst, r.offs, r.src, r.size, admit_ram);
+                if (ram_max_slots > 0 && r.size <= ram_slot_bytes) {
+                    if (const uint8_t * cached = ram_lookup(r.src, r.size, admit_ram)) {
+                        ram_copies.push_back({ r.dst, r.offs, cached, r.size });
+                        continue;
+                    }
+                    if (admit_ram) {
+                        ram_misses++;
+                    }
+                }
+                const uint8_t mode = admit_ram ? 2 : (cold_budget > 0 && r.size <= ram_slot_bytes ? 1 : 0);
+                if (mode == 1) {
+                    cold_budget--;
+                }
+                queue_direct(r.dst, r.offs, r.src, r.size, mode);
             }
         }
+
         if (pieces.empty()) {
+            for (const ram_copy & rc : ram_copies) {
+                ggml_backend_tensor_set_async(backend, rc.dst, rc.src, rc.dst_offs, rc.size);
+            }
             return;
         }
         {
@@ -1723,25 +1809,48 @@ struct moe_cache_reader {
             n_taken = 0;
         }
 
-        // keep up to n_slots reads in flight, a slot is reused once the upload from it is done
+        // pre-dispatch the initial window of direct I/O pieces before uploading Tier-2 RAM hits so NVMe reads overlap with PCIe uploads
         size_t n_disp = 0;
-        for (size_t i = 0; i < pieces.size(); ++i) {
-            while (ok && n_disp < pieces.size() && n_disp < i + st.slots.size()) {
-                slot & s = st.slots[(st.next + n_disp) % st.slots.size()];
-                if (s.busy) {
-                    if (s.event) {
-                        ggml_backend_event_synchronize(s.event);
+        auto dispatch_up_to = [&](size_t limit) {
+            size_t dispatched = 0;
+            while (ok && n_disp < limit) {
+                const size_t slot_idx = (st.next + n_disp) % st.slots.size();
+                const size_t grp_idx  = slot_idx / event_group_size;
+                event_group & grp     = st.groups[grp_idx];
+                if (grp.busy) {
+                    if (grp.event) {
+                        ggml_backend_event_synchronize(grp.event);
                     } else {
                         ggml_backend_synchronize(backend);
                     }
-                    s.busy = false;
+                    grp.busy = false;
                 }
-                pieces[n_disp].buf = s.data;
+                pieces[n_disp].buf = st.slots[slot_idx].data;
+                n_disp++;
+                dispatched++;
+            }
+            if (dispatched > 0) {
                 {
                     std::lock_guard<std::mutex> lock(mutex);
-                    n_ready = ++n_disp;
+                    n_ready = n_disp;
                 }
-                cv_work.notify_one();
+                cv_work.notify_all();
+            }
+        };
+
+        dispatch_up_to(std::min(pieces.size(), st.slots.size()));
+
+        for (const ram_copy & rc : ram_copies) {
+            ggml_backend_tensor_set_async(backend, rc.dst, rc.src, rc.dst_offs, rc.size);
+        }
+
+        // keep up to n_slots reads in flight; synchronize and record events per 8-slot (16 MiB) quarter-ring group
+        bool group_used = false;
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            if (i > 0 && (i % event_group_size) == 0) {
+                const size_t disp_limit = std::min(pieces.size(), (i / event_group_size) * event_group_size + st.slots.size());
+                dispatch_up_to(disp_limit);
+                group_used = false;
             }
 
             const piece & p = pieces[i];
@@ -1755,21 +1864,30 @@ struct moe_cache_reader {
             }
             if (p.buf != nullptr && state[i] == 1) {
                 ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
-                slot & s = st.slots[(st.next + i) % st.slots.size()];
-                if (s.event) {
-                    ggml_backend_event_record(s.event, backend);
-                }
-                s.busy = true;
+                group_used = true;
                 bytes += p.n;
-                if (p.admit_ram) {
-                    ram_insert(p.src, p.buf + p.skew, p.n);
+                if (p.admit_ram == 2) {
+                    ram_insert(p.src, p.buf + p.skew, p.n, true);
+                } else if (p.admit_ram == 1) {
+                    ram_insert(p.src, p.buf + p.skew, p.n, false);
                 }
             } else {
                 ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
             }
+
+            if (((i + 1) % event_group_size == 0 || i + 1 == pieces.size()) && group_used) {
+                const size_t grp_idx = ((st.next + i) % st.slots.size()) / event_group_size;
+                event_group & grp    = st.groups[grp_idx];
+                if (grp.event) {
+                    ggml_backend_event_record(grp.event, backend);
+                }
+                grp.busy   = true;
+                group_used = false;
+            }
         }
 
-        st.next = (st.next + n_disp) % st.slots.size();
+        const size_t used_groups = (n_disp + event_group_size - 1) / event_group_size;
+        st.next = (st.next + used_groups * event_group_size) % st.slots.size();
     }
 };
 
@@ -4258,9 +4376,10 @@ struct llama_moe_cache::impl {
             if (reader->ram_max_slots > 0) {
                 const size_t total_ram = reader->ram_hits + reader->ram_misses;
                 const double hit_pct   = total_ram > 0 ? 100.0 * (double) reader->ram_hits / (double) total_ram : 0.0;
-                LLAMA_LOG_INFO("llama_moe_cache: Tier-2 RAM LRU: %d/%d slots filled, %zu/%zu hits (%.2f%%), %.2f MiB served from RAM, %zu evictions\n",
+                LLAMA_LOG_INFO("llama_moe_cache: Tier-2 RAM LRU: %d/%d slots filled, decode %zu/%zu hits (%.2f%%, %.2f MiB), prefill %zu hits (%.2f MiB), %zu evictions\n",
                     reader->ram_n_filled, reader->ram_max_slots, reader->ram_hits, total_ram, hit_pct,
-                    reader->ram_hit_bytes/1024.0/1024.0, reader->ram_evictions);
+                    reader->ram_hit_bytes/1024.0/1024.0, reader->ram_prefill_hits,
+                    reader->ram_prefill_bytes/1024.0/1024.0, reader->ram_evictions);
             }
         }
         for (const device & d : devices) {
@@ -4550,7 +4669,7 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
     if (!pimpl->reader || pimpl->pins.has(w)) {
         return false;
     }
-    pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });
+    pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size, (size_t) w->nb[2] });
     return true;
 }
 
