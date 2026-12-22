@@ -3264,7 +3264,8 @@ struct llama_moe_cache::impl {
             return 0;
         }
 
-        const int32_t * slots = g.lru.slot_map[b.il];
+        const int32_t pil = layers[b.il].phys_il >= 0 ? layers[b.il].phys_il : b.il;
+        const int32_t * slots = g.lru.slot_map[pil];
         if (slots == nullptr || slots[e] >= g.n_slots) {
             return 0;
         }
@@ -3916,6 +3917,9 @@ struct llama_moe_cache::impl {
                 g.lru.n_filled++;
             }
             slot += count;
+        }
+        if (g.lru.evict_enabled) {
+            g.lru.sync_all_slots();
         }
         ggml_backend_synchronize(backend);
         g.dev.host_newer = true;
