@@ -1257,84 +1257,431 @@ struct moe_cache_reader {
     bool   ok    = true; // false after a failed read, then the uploads read through mmap
     size_t bytes = 0;    // read with direct I/O
 
-    // bounded Tier-2 OS-RAM expert LRU in front of direct I/O (env-gated: LLAMA_MOE_CACHE_RAM_MIB)
-    size_t ram_slot_bytes      = 0;
-    size_t ram_slots_per_chunk = 0;
-    int32_t ram_max_slots      = 0;
-    int32_t ram_n_filled       = 0;
-    int32_t ram_head           = -1;
-    int32_t ram_tail           = -1;
-    uint64_t ram_batch_id      = 1;
-    bool ram_full_logged       = false;
-    size_t ram_hits            = 0;
-    size_t ram_misses          = 0;
-    size_t ram_hit_bytes       = 0;
-    size_t ram_prefill_hits    = 0;
-    size_t ram_prefill_bytes   = 0;
-    size_t ram_evictions       = 0;
-    std::vector<ram_copy> ram_copies;
-    std::vector<std::unique_ptr<uint8_t[]>> ram_chunks;
-    std::unordered_map<const uint8_t *, int32_t> ram_map;
-    std::vector<const uint8_t *> ram_key;
-    std::vector<size_t> ram_size;
-    std::vector<int32_t> ram_prev;
-    std::vector<int32_t> ram_next;
-    std::vector<uint64_t> ram_last_batch;
+    struct ram_size_spec {
+        size_t elem_bytes;
+        size_t host_bytes;
+    };
 
-    uint8_t * ram_slot_ptr(int32_t s) const {
-        const size_t ci = (size_t) s / ram_slots_per_chunk;
-        const size_t si = (size_t) s % ram_slots_per_chunk;
-        return ram_chunks[ci].get() + si * ram_slot_bytes;
+    struct ram_loc {
+        int32_t pool;
+        int32_t slot;
+    };
+
+    struct ram_crf_entry {
+        float    crf      = 0.0f;
+        uint64_t last_use = 0;
+    };
+
+    static constexpr int    ram_n_class      = 8;
+    static constexpr size_t ram_chunk_target = 16ull * 1024ull * 1024ull; // 16 MiB exact-fit per-quant slab chunks
+
+    struct ram_pool {
+        size_t  slot_bytes      = 0;
+        size_t  slots_per_chunk = 0;
+        size_t  chunk_bytes     = 0;
+        size_t  host_bytes      = 0;
+        size_t  cold_max_bytes  = 0;
+        int32_t n_slots         = 0;
+        int32_t n_filled        = 0;
+        size_t  evicts          = 0;
+
+        std::vector<std::unique_ptr<uint8_t[]>> chunks;
+        std::vector<int32_t>                    free_slots;
+
+        std::vector<const uint8_t *> key;
+        std::vector<size_t>          size;
+        std::vector<int8_t>          list_of;
+        std::vector<int32_t>         prev;
+        std::vector<int32_t>         next;
+        std::vector<uint64_t>        last_use;
+        std::vector<uint64_t>        last_batch;
+
+        std::array<int32_t, ram_n_class> head;
+        std::array<int32_t, ram_n_class> tail;
+
+        ram_pool() {
+            head.fill(-1);
+            tail.fill(-1);
+        }
+
+        size_t allocated_bytes() const {
+            return chunks.size() * chunk_bytes;
+        }
+
+        uint8_t * ptr(int32_t s) const {
+            const size_t ci = (size_t) s / slots_per_chunk;
+            const size_t si = (size_t) s % slots_per_chunk;
+            return chunks[ci].get() + si * slot_bytes;
+        }
+
+        void unlink(int32_t s) {
+            const int c = list_of[s];
+            if (c < 0) {
+                return;
+            }
+            const int32_t p = prev[s];
+            const int32_t n = next[s];
+            if (p >= 0) {
+                next[p] = n;
+            } else if (head[c] == s) {
+                head[c] = n;
+            }
+            if (n >= 0) {
+                prev[n] = p;
+            } else if (tail[c] == s) {
+                tail[c] = p;
+            }
+            prev[s]    = -1;
+            next[s]    = -1;
+            list_of[s] = -1;
+        }
+
+        void push_tail(int32_t s, int c) {
+            prev[s] = tail[c];
+            next[s] = -1;
+            if (tail[c] >= 0) {
+                next[tail[c]] = s;
+            } else {
+                head[c] = s;
+            }
+            tail[c]    = s;
+            list_of[s] = (int8_t) c;
+        }
+
+        void push_head(int32_t s, int c) {
+            prev[s] = -1;
+            next[s] = head[c];
+            if (head[c] >= 0) {
+                prev[head[c]] = s;
+            } else {
+                tail[c] = s;
+            }
+            head[c]    = s;
+            list_of[s] = (int8_t) c;
+        }
+
+        void replace_in_list(int32_t old_s, int32_t new_s) {
+            const int c = list_of[old_s];
+            GGML_ASSERT(c >= 0 && list_of[new_s] < 0 && old_s != new_s);
+            const int32_t p = prev[old_s];
+            const int32_t n = next[old_s];
+            prev[new_s]     = p;
+            next[new_s]     = n;
+            list_of[new_s]  = (int8_t) c;
+            if (p >= 0) {
+                next[p] = new_s;
+            } else {
+                head[c] = new_s;
+            }
+            if (n >= 0) {
+                prev[n] = new_s;
+            } else {
+                tail[c] = new_s;
+            }
+            prev[old_s]    = -1;
+            next[old_s]    = -1;
+            list_of[old_s] = -1;
+        }
+
+        int32_t victim(uint64_t cur_clock, uint64_t cur_batch, int32_t max_slot_excl, double & out_score) const {
+            int32_t best_s     = -1;
+            double  best_score = -1.0;
+            for (int c = 0; c < ram_n_class; ++c) {
+                for (int32_t s = head[c]; s >= 0; s = next[s]) {
+                    if (s >= max_slot_excl || last_batch[s] + 1 >= cur_batch) {
+                        continue;
+                    }
+                    const double age   = cur_clock >= last_use[s] ? (double) (cur_clock - last_use[s]) : 0.0;
+                    const double score = std::ldexp(age, -c);
+                    if (score > best_score) {
+                        best_score = score;
+                        best_s     = s;
+                    }
+                    break;
+                }
+            }
+            out_score = best_score;
+            return best_s;
+        }
+
+        void append_chunk(std::unique_ptr<uint8_t[]> buf) {
+            const int32_t base  = n_slots;
+            const int32_t added = (int32_t) slots_per_chunk;
+            chunks.push_back(std::move(buf));
+            n_slots += added;
+            key.resize((size_t) n_slots, nullptr);
+            size.resize((size_t) n_slots, 0);
+            list_of.resize((size_t) n_slots, -1);
+            prev.resize((size_t) n_slots, -1);
+            next.resize((size_t) n_slots, -1);
+            last_use.resize((size_t) n_slots, 0);
+            last_batch.resize((size_t) n_slots, 0);
+            free_slots.reserve(free_slots.size() + (size_t) added);
+            for (int32_t s = n_slots - 1; s >= base; --s) {
+                free_slots.push_back(s);
+            }
+        }
+    };
+
+    // bounded Tier-2 OS-RAM expert ClassLRU with per-quant dynamic slabs (env-gated: LLAMA_MOE_CACHE_RAM_MIB)
+    size_t   ram_budget_bytes   = 0;
+    size_t   ram_alloc_bytes    = 0;
+    size_t   ram_max_slot_bytes = 0;
+    bool     ram_capped         = false;
+    bool     ram_full_logged    = false;
+    uint64_t ram_batch_id       = 1;
+    uint64_t ram_clock          = 0;
+    double   ram_crf_half_life  = 32768.0;
+    size_t   ram_hits           = 0;
+    size_t   ram_misses         = 0;
+    size_t   ram_hit_bytes      = 0;
+    size_t   ram_prefill_hits   = 0;
+    size_t   ram_prefill_bytes  = 0;
+    size_t   ram_evictions      = 0;
+    size_t   ram_rebalances     = 0;
+    std::vector<ram_copy>                               ram_copies;
+    std::vector<ram_pool>                               ram_pools;
+    std::unordered_map<const uint8_t *, ram_loc>        ram_map;
+    std::unordered_map<const uint8_t *, ram_crf_entry>  ram_hist;
+
+    bool ram_enabled() const {
+        return !ram_pools.empty() && ram_budget_bytes > 0;
     }
 
-    void ram_unlink(int32_t s) {
-        const int32_t p = ram_prev[s];
-        const int32_t n = ram_next[s];
-        if (p >= 0) {
-            ram_next[p] = n;
-        } else if (ram_head == s) {
-            ram_head = n;
+    int32_t ram_total_slots() const {
+        int32_t tot = 0;
+        for (const ram_pool & p : ram_pools) {
+            tot += p.n_slots;
         }
-        if (n >= 0) {
-            ram_prev[n] = p;
-        } else if (ram_tail == s) {
-            ram_tail = p;
-        }
-        ram_prev[s] = -1;
-        ram_next[s] = -1;
+        return tot;
     }
 
-    void ram_push_front(int32_t s) {
-        ram_prev[s] = -1;
-        ram_next[s] = ram_head;
-        if (ram_head >= 0) {
-            ram_prev[ram_head] = s;
-        } else {
-            ram_tail = s;
+    int32_t ram_total_filled() const {
+        int32_t tot = 0;
+        for (const ram_pool & p : ram_pools) {
+            tot += p.n_filled;
         }
-        ram_head = s;
+        return tot;
     }
 
-    void ram_push_back(int32_t s) {
-        ram_next[s] = -1;
-        ram_prev[s] = ram_tail;
-        if (ram_tail >= 0) {
-            ram_next[ram_tail] = s;
-        } else {
-            ram_head = s;
+    int32_t ram_find_pool(size_t sz) const {
+        for (size_t i = 0; i < ram_pools.size(); ++i) {
+            if (sz <= ram_pools[i].slot_bytes) {
+                return (int32_t) i;
+            }
         }
-        ram_tail = s;
+        return -1;
     }
 
-    void ram_touch(int32_t s) {
-        if (s != ram_head) {
-            ram_unlink(s);
-            ram_push_front(s);
-        }
-        ram_last_batch[s] = ram_batch_id;
+    int ram_touch_crf(const uint8_t * src) {
+        ram_clock++;
+        ram_crf_entry & h = ram_hist[src];
+        const double dec  = h.crf > 0.0f && ram_clock > h.last_use
+            ? std::exp2(-(double) (ram_clock - h.last_use) / ram_crf_half_life)
+            : 0.0;
+        h.crf      = (float) std::fma((double) h.crf, dec, 1.0);
+        h.last_use = ram_clock;
+        const int c = (int) std::log2(std::max(1.0f, h.crf));
+        return std::clamp(c, 0, ram_n_class - 1);
     }
 
-    void ram_init(size_t max_expert_bytes) {
+    void ram_touch_slot(ram_pool & pool, int32_t s) {
+        const int nc = ram_touch_crf(pool.key[s]);
+        if (pool.list_of[s] != nc || s != pool.tail[nc]) {
+            pool.unlink(s);
+            pool.push_tail(s, nc);
+        }
+        pool.last_use[s]   = ram_clock;
+        pool.last_batch[s] = ram_batch_id;
+    }
+
+    bool ram_try_alloc_chunk(ram_pool & pool) {
+        if (ram_capped || ram_alloc_bytes + pool.chunk_bytes > ram_budget_bytes) {
+            return false;
+        }
+        bool allow_alloc = true;
+#ifdef _WIN32
+        MEMORYSTATUSEX mst = {};
+        mst.dwLength       = sizeof(mst);
+        if (GlobalMemoryStatusEx(&mst)) {
+            constexpr size_t min_phys_reserve   = 3072ull * 1024ull * 1024ull; // keep >= 3 GiB physical RAM free for mmproj/prompt-cache/OS
+            constexpr size_t min_commit_reserve = 2048ull * 1024ull * 1024ull; // keep >= 2 GiB commit headroom
+            if (mst.ullAvailPhys < pool.chunk_bytes + min_phys_reserve) {
+                allow_alloc = false;
+            } else if (mst.ullAvailPageFile < pool.chunk_bytes + min_commit_reserve) {
+                // GlobalMemoryStatusEx reports the currently allocated pagefile, not its maximum size.
+                // When ample physical RAM is free, probe commit headroom atomically via VirtualAlloc so
+                // Windows can grow a dynamic pagefile while still guaranteeing >= 2 GiB commit headroom.
+                void * probe = VirtualAlloc(nullptr, pool.chunk_bytes + min_commit_reserve, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                if (probe != nullptr) {
+                    VirtualFree(probe, 0, MEM_RELEASE);
+                } else {
+                    allow_alloc = false;
+                }
+            }
+            if (!allow_alloc) {
+                LLAMA_LOG_INFO(
+                    "%s: Tier-2 RAM ClassLRU capped at %d slots (%.2f MiB) to preserve OS headroom "
+                    "(avail commit=%.2f GiB, avail phys=%.2f GiB)\n",
+                    __func__, ram_total_slots(), ram_alloc_bytes / 1024.0 / 1024.0,
+                    mst.ullAvailPageFile / 1024.0 / 1024.0 / 1024.0, mst.ullAvailPhys / 1024.0 / 1024.0 / 1024.0);
+                ram_capped       = true;
+                ram_budget_bytes = ram_alloc_bytes;
+            }
+        }
+#endif
+        if (!allow_alloc) {
+            return false;
+        }
+        try {
+            std::unique_ptr<uint8_t[]> buf(new uint8_t[pool.chunk_bytes]);
+            pool.append_chunk(std::move(buf));
+            ram_alloc_bytes += pool.chunk_bytes;
+            return true;
+        } catch (const std::bad_alloc &) {
+            LLAMA_LOG_WARN("%s: Tier-2 RAM ClassLRU capped at %d slots (%.2f MiB) after allocation failure\n",
+                __func__, ram_total_slots(), ram_alloc_bytes / 1024.0 / 1024.0);
+            ram_capped       = true;
+            ram_budget_bytes = ram_alloc_bytes;
+            return false;
+        }
+    }
+
+    bool ram_shrink_last_chunk(int32_t donor_pi) {
+        ram_pool & donor = ram_pools[donor_pi];
+        if (donor.chunks.size() < 2) {
+            return false;
+        }
+        const int32_t spc  = (int32_t) donor.slots_per_chunk;
+        const int32_t base = donor.n_slots - spc;
+        // Never touch a tail chunk containing a slot referenced by the current or previous upload batch.
+        for (int32_t s = base; s < donor.n_slots; ++s) {
+            if (donor.key[s] != nullptr && donor.last_batch[s] + 1 >= ram_batch_id) {
+                return false;
+            }
+        }
+        // Strip any free slots in [base, n_slots) first so free_slots only contains indices < base.
+        donor.free_slots.erase(
+            std::remove_if(donor.free_slots.begin(), donor.free_slots.end(), [base](int32_t s) { return s >= base; }),
+            donor.free_slots.end());
+
+        for (int32_t s = base; s < donor.n_slots; ++s) {
+            if (donor.key[s] == nullptr) {
+                continue;
+            }
+            if (!donor.free_slots.empty()) {
+                const int32_t v = donor.free_slots.back();
+                donor.free_slots.pop_back();
+                std::memcpy(donor.ptr(v), donor.ptr(s), donor.slot_bytes);
+                donor.key[v]        = donor.key[s];
+                donor.size[v]       = donor.size[s];
+                donor.last_use[v]   = donor.last_use[s];
+                donor.last_batch[v] = donor.last_batch[s];
+                donor.replace_in_list(s, v);
+                ram_map[donor.key[v]] = { donor_pi, v };
+                donor.key[s]          = nullptr;
+                donor.size[s]         = 0;
+                continue;
+            }
+            double        v_score = -1.0;
+            const int32_t v       = donor.victim(ram_clock, ram_batch_id, base, v_score);
+            const double  s_age   = ram_clock >= donor.last_use[s] ? (double) (ram_clock - donor.last_use[s]) : 0.0;
+            const double  s_score = std::ldexp(s_age, -(int) donor.list_of[s]);
+            if (v < 0 || s_score >= v_score) {
+                donor.unlink(s);
+                ram_map.erase(donor.key[s]);
+                donor.key[s]  = nullptr;
+                donor.size[s] = 0;
+                donor.n_filled--;
+                ram_evictions++;
+            } else {
+                donor.unlink(v);
+                ram_map.erase(donor.key[v]);
+                donor.n_filled--;
+                ram_evictions++;
+                std::memcpy(donor.ptr(v), donor.ptr(s), donor.slot_bytes);
+                donor.key[v]        = donor.key[s];
+                donor.size[v]       = donor.size[s];
+                donor.last_use[v]   = donor.last_use[s];
+                donor.last_batch[v] = donor.last_batch[s];
+                donor.replace_in_list(s, v);
+                ram_map[donor.key[v]] = { donor_pi, v };
+                donor.key[s]          = nullptr;
+                donor.size[s]         = 0;
+            }
+        }
+
+        donor.chunks.pop_back();
+        donor.n_slots = base;
+        donor.key.resize((size_t) base);
+        donor.size.resize((size_t) base);
+        donor.list_of.resize((size_t) base);
+        donor.prev.resize((size_t) base);
+        donor.next.resize((size_t) base);
+        donor.last_use.resize((size_t) base);
+        donor.last_batch.resize((size_t) base);
+        ram_alloc_bytes -= donor.chunk_bytes;
+        return true;
+    }
+
+    bool ram_try_rebalance(int32_t need_pi) {
+        if (ram_pools.size() < 2) {
+            return false;
+        }
+        ram_pool &    need       = ram_pools[need_pi];
+        double        need_score = -1.0;
+        const int32_t need_s     = need.victim(ram_clock, ram_batch_id, need.n_slots, need_score);
+        if (need_s < 0) {
+            return false;
+        }
+        int32_t best_pi    = -1;
+        double  best_score = -1.0;
+        for (size_t i = 0; i < ram_pools.size(); ++i) {
+            if ((int32_t) i == need_pi) {
+                continue;
+            }
+            const ram_pool & cand = ram_pools[i];
+            if (cand.chunks.size() < 2) {
+                continue;
+            }
+            const bool fits_1 = (ram_alloc_bytes - cand.chunk_bytes + need.chunk_bytes <= ram_budget_bytes);
+            const bool fits_2 = !fits_1 && cand.chunks.size() >= 3 &&
+                (ram_alloc_bytes - 2 * cand.chunk_bytes + need.chunk_bytes <= ram_budget_bytes);
+            if (!fits_1 && !fits_2) {
+                continue;
+            }
+            double        cand_score = -1.0;
+            const int32_t cand_s     = cand.victim(ram_clock, ram_batch_id, cand.n_slots, cand_score);
+            if (cand_s >= 0 && cand_score > best_score) {
+                best_score = cand_score;
+                best_pi    = (int32_t) i;
+            }
+        }
+        if (best_pi < 0 || best_score <= need_score * 1.35) {
+            return false;
+        }
+        if (!ram_shrink_last_chunk(best_pi)) {
+            return false;
+        }
+        if (ram_alloc_bytes + need.chunk_bytes > ram_budget_bytes) {
+            if (!ram_shrink_last_chunk(best_pi) || ram_alloc_bytes + need.chunk_bytes > ram_budget_bytes) {
+                return false;
+            }
+        }
+        try {
+            std::unique_ptr<uint8_t[]> buf(new uint8_t[need.chunk_bytes]);
+            need.append_chunk(std::move(buf));
+            ram_alloc_bytes += need.chunk_bytes;
+            ram_rebalances++;
+            return true;
+        } catch (const std::bad_alloc &) {
+            ram_capped       = true;
+            ram_budget_bytes = ram_alloc_bytes;
+            return false;
+        }
+    }
+
+    void ram_init(const std::vector<ram_size_spec> & size_specs) {
         const char * env_ram = getenv("LLAMA_MOE_CACHE_RAM_MIB");
         if (env_ram == nullptr || *env_ram == '\0') {
             return;
@@ -1344,156 +1691,185 @@ struct moe_cache_reader {
             return;
         }
         const size_t budget = (size_t) mib * 1024ull * 1024ull;
-        const size_t unit   = max_expert_bytes > 0 ? std::min(GGML_PAD(max_expert_bytes, (size_t) 4096), slot_size) : slot_size;
-        const size_t n      = budget / unit;
-        if (n < 64) {
-            LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_RAM_MIB=%lld is too small (%zu slots), Tier-2 RAM LRU disabled\n", __func__, mib, n);
+
+        std::map<size_t, size_t> class_host;
+        for (const ram_size_spec & sp : size_specs) {
+            if (sp.elem_bytes == 0 || sp.elem_bytes > slot_size) {
+                continue;
+            }
+            const size_t unit = std::min(GGML_PAD(sp.elem_bytes, (size_t) 64), slot_size);
+            class_host[unit] += std::max<size_t>(sp.host_bytes, unit);
+        }
+        if (class_host.empty()) {
+            class_host[slot_size] = slot_size;
+        }
+
+        size_t total_host = 0;
+        for (const auto & [unit, hb] : class_host) {
+            total_host += hb;
+        }
+
+        std::vector<ram_pool> pools;
+        size_t                est_slots = 0;
+        size_t                max_unit  = 0;
+        for (const auto & [unit, hb] : class_host) {
+            ram_pool p;
+            p.slot_bytes      = unit;
+            p.slots_per_chunk = std::max<size_t>(1, ram_chunk_target / unit);
+            p.chunk_bytes     = p.slots_per_chunk * unit;
+            p.host_bytes      = hb;
+            const size_t prop = (size_t) ((double) budget * (double) hb / (double) total_host);
+            p.cold_max_bytes  = std::max(p.chunk_bytes, (prop / p.chunk_bytes) * p.chunk_bytes);
+            est_slots += prop / unit;
+            max_unit = std::max(max_unit, unit);
+            pools.push_back(std::move(p));
+        }
+
+        if (est_slots < 64) {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_RAM_MIB=%lld is too small (~%zu slots), Tier-2 RAM ClassLRU disabled\n",
+                __func__, mib, est_slots);
             return;
         }
-        ram_slot_bytes      = unit;
-        ram_slots_per_chunk = std::max<size_t>(1, (64ull * 1024ull * 1024ull) / ram_slot_bytes);
-        ram_max_slots       = (int32_t) std::min<size_t>(n, (size_t) INT32_MAX);
-        ram_map.reserve((size_t) ram_max_slots * 2);
-        ram_key.assign((size_t) ram_max_slots, nullptr);
-        ram_size.assign((size_t) ram_max_slots, 0);
-        ram_prev.assign((size_t) ram_max_slots, -1);
-        ram_next.assign((size_t) ram_max_slots, -1);
-        ram_last_batch.assign((size_t) ram_max_slots, 0);
-        LLAMA_LOG_INFO("%s: Tier-2 RAM expert LRU enabled: %.2f MiB (%d slots x %.3f MiB, on-demand 64 MiB chunks)\n",
-            __func__, (double) ram_max_slots * ram_slot_bytes / 1024.0 / 1024.0, ram_max_slots, ram_slot_bytes / 1024.0 / 1024.0);
+
+        ram_budget_bytes   = budget;
+        ram_max_slot_bytes = max_unit;
+        ram_crf_half_life  = std::max(4096.0, 3.0 * (double) est_slots);
+        ram_pools          = std::move(pools);
+        ram_map.reserve(est_slots * 2);
+        ram_hist.reserve(est_slots * 4);
+
+        // Seed 1 initial slab chunk per size class so every quant class is immediately live.
+        for (ram_pool & p : ram_pools) {
+            ram_try_alloc_chunk(p);
+        }
+
+        std::string desc;
+        for (size_t i = 0; i < ram_pools.size(); ++i) {
+            char buf[96];
+            snprintf(buf, sizeof(buf), "%s%.3f MiB (%zu/slab)", i > 0 ? ", " : "",
+                ram_pools[i].slot_bytes / 1024.0 / 1024.0, ram_pools[i].slots_per_chunk);
+            desc += buf;
+        }
+        LLAMA_LOG_INFO("%s: Tier-2 RAM expert ClassLRU enabled: %.2f MiB (~%zu slots, %zu size class%s: %s, hl=%.0f, 16 MiB dynamic slabs)\n",
+            __func__, ram_budget_bytes / 1024.0 / 1024.0, est_slots, ram_pools.size(),
+            ram_pools.size() == 1 ? "" : "es", desc.c_str(), ram_crf_half_life);
     }
 
     const uint8_t * ram_lookup(const uint8_t * src, size_t size, bool touch = true) {
-        if (ram_max_slots <= 0 || size > ram_slot_bytes) {
+        if (!ram_enabled() || size > ram_max_slot_bytes) {
             return nullptr;
         }
         const auto it = ram_map.find(src);
         if (it == ram_map.end()) {
             return nullptr;
         }
-        const int32_t s = it->second;
-        if (ram_size[s] != size) {
+        const ram_loc loc  = it->second;
+        ram_pool &    pool = ram_pools[loc.pool];
+        if (pool.size[loc.slot] != size) {
             return nullptr;
         }
         if (touch) {
-            ram_touch(s);
+            ram_touch_slot(pool, loc.slot);
             ram_hits++;
             ram_hit_bytes += size;
         } else {
             ram_prefill_hits++;
             ram_prefill_bytes += size;
         }
-        return ram_slot_ptr(s);
+        return pool.ptr(loc.slot);
     }
 
     void ram_insert(const uint8_t * src, const uint8_t * data, size_t size, bool allow_evict = true) {
-        if (ram_max_slots <= 0 || size == 0 || size > ram_slot_bytes) {
+        if (!ram_enabled() || size == 0 || size > ram_max_slot_bytes) {
             return;
         }
         const auto it = ram_map.find(src);
         if (it != ram_map.end()) {
-            const int32_t s = it->second;
-            if (ram_size[s] == size) {
+            const ram_loc loc  = it->second;
+            ram_pool &    pool = ram_pools[loc.pool];
+            if (pool.size[loc.slot] == size) {
                 if (allow_evict) {
-                    ram_touch(s);
+                    ram_touch_slot(pool, loc.slot);
                 }
                 return;
             }
-            std::memcpy(ram_slot_ptr(s), data, size);
-            ram_size[s] = size;
-            if (allow_evict) {
-                ram_touch(s);
+            if (size <= pool.slot_bytes) {
+                std::memcpy(pool.ptr(loc.slot), data, size);
+                pool.size[loc.slot] = size;
+                if (allow_evict) {
+                    ram_touch_slot(pool, loc.slot);
+                }
+                return;
             }
-            return;
+            pool.unlink(loc.slot);
+            pool.key[loc.slot]  = nullptr;
+            pool.size[loc.slot] = 0;
+            pool.n_filled--;
+            pool.free_slots.push_back(loc.slot);
+            ram_map.erase(it);
         }
 
-        int32_t s = -1;
-        if (ram_n_filled < ram_max_slots) {
-            const int32_t cand = ram_n_filled;
-            const size_t ci    = (size_t) cand / ram_slots_per_chunk;
-            if (ci >= ram_chunks.size()) {
-                const size_t remaining   = (size_t) (ram_max_slots - cand);
-                const size_t chunk_slots = std::min(ram_slots_per_chunk, remaining);
-                const size_t chunk_bytes = chunk_slots * ram_slot_bytes;
-                bool         allow_alloc = true;
-#ifdef _WIN32
-                MEMORYSTATUSEX mst = {};
-                mst.dwLength       = sizeof(mst);
-                if (GlobalMemoryStatusEx(&mst)) {
-                    constexpr size_t min_phys_reserve   = 3072ull * 1024ull * 1024ull; // keep >= 3 GiB physical RAM free for mmproj/prompt-cache/OS
-                    constexpr size_t min_commit_reserve = 2048ull * 1024ull * 1024ull; // keep >= 2 GiB commit headroom
-                    if (mst.ullAvailPhys < chunk_bytes + min_phys_reserve) {
-                        allow_alloc = false;
-                    } else if (mst.ullAvailPageFile < chunk_bytes + min_commit_reserve) {
-                        // GlobalMemoryStatusEx reports the currently allocated pagefile, not its maximum size.
-                        // When ample physical RAM is free, probe commit headroom atomically via VirtualAlloc so
-                        // Windows can grow a dynamic pagefile while still guaranteeing >= 2 GiB commit headroom.
-                        void * probe = VirtualAlloc(nullptr, chunk_bytes + min_commit_reserve, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-                        if (probe != nullptr) {
-                            VirtualFree(probe, 0, MEM_RELEASE);
-                        } else {
-                            allow_alloc = false;
-                        }
-                    }
-                    if (!allow_alloc) {
-                        LLAMA_LOG_INFO(
-                            "%s: Tier-2 RAM LRU capped at %d slots (%.2f MiB) to preserve OS headroom "
-                            "(avail commit=%.2f GiB, avail phys=%.2f GiB)\n",
-                            __func__, ram_n_filled, (double) ram_n_filled * ram_slot_bytes / 1024.0 / 1024.0,
-                            mst.ullAvailPageFile / 1024.0 / 1024.0 / 1024.0, mst.ullAvailPhys / 1024.0 / 1024.0 / 1024.0);
-                        ram_max_slots = ram_n_filled;
-                    }
-                }
-#endif
-                if (allow_alloc) {
-                    try {
-                        ram_chunks.emplace_back(new uint8_t[chunk_bytes]);
-                    } catch (const std::bad_alloc &) {
-                        LLAMA_LOG_WARN("%s: Tier-2 RAM LRU capped at %d slots (%.2f MiB) after allocation failure\n",
-                            __func__, ram_n_filled, (double) ram_n_filled * ram_slot_bytes / 1024.0 / 1024.0);
-                        ram_max_slots = ram_n_filled;
-                    }
-                }
-            }
-            if (ram_n_filled < ram_max_slots) {
-                s = ram_n_filled++;
-                if (ram_n_filled == ram_max_slots && !ram_full_logged) {
-                    ram_full_logged = true;
-                    LLAMA_LOG_INFO("%s: Tier-2 RAM LRU filled (%d/%d slots, %.2f GiB)\n",
-                        __func__, ram_n_filled, ram_max_slots, (double) ram_n_filled * ram_slot_bytes / 1024.0 / 1024.0 / 1024.0);
-                }
+        const int32_t pi = ram_find_pool(size);
+        if (pi < 0) {
+            return;
+        }
+        ram_pool & pool = ram_pools[pi];
+        int32_t    s    = -1;
+
+        if (!pool.free_slots.empty()) {
+            s = pool.free_slots.back();
+            pool.free_slots.pop_back();
+            pool.n_filled++;
+        } else if (allow_evict || pool.allocated_bytes() + pool.chunk_bytes <= pool.cold_max_bytes) {
+            if (ram_try_alloc_chunk(pool)) {
+                s = pool.free_slots.back();
+                pool.free_slots.pop_back();
+                pool.n_filled++;
+            } else if (!ram_full_logged && ram_alloc_bytes + pool.chunk_bytes > ram_budget_bytes) {
+                ram_full_logged = true;
+                LLAMA_LOG_INFO("%s: Tier-2 RAM ClassLRU filled (%d slots, %.2f GiB)\n",
+                    __func__, ram_total_slots(), ram_alloc_bytes / 1024.0 / 1024.0 / 1024.0);
             }
         }
+
         if (s < 0) {
             if (!allow_evict) {
                 return;
             }
-            // evict LRU slot that was not uploaded in the current or previous batch
-            for (int32_t v = ram_tail; v >= 0; v = ram_prev[v]) {
-                if (ram_last_batch[v] + 1 < ram_batch_id) {
-                    s = v;
-                    break;
-                }
+            if ((pool.evicts % 32) == 0 && ram_try_rebalance(pi) && !pool.free_slots.empty()) {
+                s = pool.free_slots.back();
+                pool.free_slots.pop_back();
+                pool.n_filled++;
             }
+        }
+
+        if (s < 0) {
+            double v_score = -1.0;
+            s              = pool.victim(ram_clock, ram_batch_id, pool.n_slots, v_score);
             if (s < 0) {
                 return;
             }
-            ram_unlink(s);
-            if (ram_key[s] != nullptr) {
-                ram_map.erase(ram_key[s]);
+            pool.unlink(s);
+            if (pool.key[s] != nullptr) {
+                ram_map.erase(pool.key[s]);
             }
+            pool.evicts++;
             ram_evictions++;
         }
 
-        std::memcpy(ram_slot_ptr(s), data, size);
-        ram_key[s]        = src;
-        ram_size[s]       = size;
-        ram_last_batch[s] = allow_evict ? ram_batch_id : 0;
-        ram_map[src]      = s;
+        std::memcpy(pool.ptr(s), data, size);
+        pool.key[s]  = src;
+        pool.size[s] = size;
+        ram_map[src] = { pi, s };
         if (allow_evict) {
-            ram_push_front(s);
+            const int nc       = ram_touch_crf(src);
+            pool.last_use[s]   = ram_clock;
+            pool.last_batch[s] = ram_batch_id;
+            pool.push_tail(s, nc);
         } else {
-            ram_push_back(s);
+            pool.last_use[s]   = 0;
+            pool.last_batch[s] = 0;
+            pool.push_head(s, 0);
         }
     }
 
@@ -1508,7 +1884,7 @@ struct moe_cache_reader {
     size_t n_taken = 0;
     bool   stop    = false;
 
-    moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends, size_t max_expert_bytes = 0) {
+    moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ram_size_spec> & ram_specs = {}) {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t align_max = 1;
         for (const auto & m : model.get_mappings()) {
@@ -1575,7 +1951,7 @@ struct moe_cache_reader {
             workers.emplace_back([this] { worker(); });
         }
         LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
-        ram_init(max_expert_bytes);
+        ram_init(ram_specs);
 #else
         GGML_UNUSED(model);
         GGML_UNUSED(backends);
@@ -1725,7 +2101,21 @@ struct moe_cache_reader {
         // the workers are idle between uploads
         pieces.clear();
         ram_copies.clear();
-        size_t cold_budget = (!admit_ram && ram_max_slots > ram_n_filled) ? (size_t) (ram_max_slots - ram_n_filled) : 0;
+        const bool               use_ram = ram_enabled();
+        std::vector<size_t>      cold_budget(ram_pools.size(), 0);
+        if (!admit_ram && use_ram) {
+            const size_t global_rem = (!ram_capped && ram_budget_bytes > ram_alloc_bytes) ? (ram_budget_bytes - ram_alloc_bytes) : 0;
+            for (size_t pi = 0; pi < ram_pools.size(); ++pi) {
+                const ram_pool & p   = ram_pools[pi];
+                size_t           cnt = p.free_slots.size();
+                const size_t     cur = p.allocated_bytes();
+                if (global_rem >= p.chunk_bytes && p.cold_max_bytes > cur) {
+                    const size_t add_bytes = std::min(p.cold_max_bytes - cur, global_rem);
+                    cnt += (add_bytes / p.chunk_bytes) * p.slots_per_chunk;
+                }
+                cold_budget[pi] = cnt;
+            }
+        }
 
         auto queue_direct = [&](ggml_tensor * dst, size_t dst_offs, const uint8_t * src, size_t sz, uint8_t admit_mode) {
             const file * f = find(src, sz);
@@ -1739,17 +2129,18 @@ struct moe_cache_reader {
                 const size_t n      = std::min(sz - done, slot_size - skew);
                 const size_t n_read = GGML_PAD(skew + n, f->align);
                 const size_t start  = offs - skew;
-                const uint8_t admit = (admit_mode != 0 && ram_max_slots > 0 && done == 0 && n == sz && sz <= ram_slot_bytes) ? admit_mode : 0;
+                const uint8_t admit = (admit_mode != 0 && use_ram && done == 0 && n == sz && sz <= ram_max_slot_bytes) ? admit_mode : 0;
                 pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, dst, dst_offs + done, src + done, skew, n, admit });
                 done += n;
             }
         };
 
         for (const range & r : ranges) {
-            if (ram_max_slots > 0 && r.elem_size > 0 && r.elem_size <= ram_slot_bytes && r.size >= r.elem_size) {
-                size_t miss_start = 0;
-                bool   has_miss   = false;
-                size_t off        = 0;
+            if (use_ram && r.elem_size > 0 && r.elem_size <= ram_max_slot_bytes && r.size >= r.elem_size) {
+                const int32_t pi         = ram_find_pool(r.elem_size);
+                size_t        miss_start = 0;
+                bool          has_miss   = false;
+                size_t        off        = 0;
                 for (; off + r.elem_size <= r.size; off += r.elem_size) {
                     if (const uint8_t * cached = ram_lookup(r.src + off, r.elem_size, admit_ram)) {
                         if (has_miss) {
@@ -1760,12 +2151,12 @@ struct moe_cache_reader {
                     } else if (admit_ram) {
                         ram_misses++;
                         queue_direct(r.dst, r.offs + off, r.src + off, r.elem_size, 2);
-                    } else if (cold_budget > 0) {
+                    } else if (pi >= 0 && cold_budget[pi] > 0) {
                         if (has_miss) {
                             queue_direct(r.dst, r.offs + miss_start, r.src + miss_start, off - miss_start, 0);
                             has_miss = false;
                         }
-                        cold_budget--;
+                        cold_budget[pi]--;
                         queue_direct(r.dst, r.offs + off, r.src + off, r.elem_size, 1);
                     } else if (!has_miss) {
                         miss_start = off;
@@ -1779,7 +2170,8 @@ struct moe_cache_reader {
                     queue_direct(r.dst, r.offs + off, r.src + off, rem, 0);
                 }
             } else {
-                if (ram_max_slots > 0 && r.size <= ram_slot_bytes) {
+                const int32_t pi = (use_ram && r.size <= ram_max_slot_bytes) ? ram_find_pool(r.size) : -1;
+                if (pi >= 0) {
                     if (const uint8_t * cached = ram_lookup(r.src, r.size, admit_ram)) {
                         ram_copies.push_back({ r.dst, r.offs, cached, r.size });
                         continue;
@@ -1788,9 +2180,9 @@ struct moe_cache_reader {
                         ram_misses++;
                     }
                 }
-                const uint8_t mode = admit_ram ? 2 : (cold_budget > 0 && r.size <= ram_slot_bytes ? 1 : 0);
+                const uint8_t mode = admit_ram ? 2 : (pi >= 0 && cold_budget[pi] > 0 ? 1 : 0);
                 if (mode == 1) {
-                    cold_budget--;
+                    cold_budget[pi]--;
                 }
                 queue_direct(r.dst, r.offs, r.src, r.size, mode);
             }
@@ -2706,13 +3098,17 @@ struct llama_moe_cache::impl {
                             cache_backends.push_back(d.backend);
                         }
                     }
-                    size_t max_expert_bytes = 0;
+                    std::vector<moe_cache_reader::ram_size_spec> ram_specs;
                     for (const group & g : groups) {
+                        if (g.n_slots == 0) {
+                            continue;
+                        }
+                        const size_t n_exp_total = g.layers.size() * (size_t) g.ref[0]->ne[2];
                         for (const ggml_tensor * t : g.ref) {
-                            max_expert_bytes = std::max(max_expert_bytes, (size_t) t->nb[2]);
+                            ram_specs.push_back({ (size_t) t->nb[2], n_exp_total * (size_t) t->nb[2] });
                         }
                     }
-                    reader = std::make_unique<moe_cache_reader>(model, cache_backends, max_expert_bytes);
+                    reader = std::make_unique<moe_cache_reader>(model, cache_backends, ram_specs);
                     if (reader->stages.empty()) {
                         reader.reset();
                     }
@@ -4373,13 +4769,30 @@ struct llama_moe_cache::impl {
         }
         if (reader) {
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
-            if (reader->ram_max_slots > 0) {
+            if (reader->ram_enabled()) {
                 const size_t total_ram = reader->ram_hits + reader->ram_misses;
                 const double hit_pct   = total_ram > 0 ? 100.0 * (double) reader->ram_hits / (double) total_ram : 0.0;
-                LLAMA_LOG_INFO("llama_moe_cache: Tier-2 RAM LRU: %d/%d slots filled, decode %zu/%zu hits (%.2f%%, %.2f MiB), prefill %zu hits (%.2f MiB), %zu evictions\n",
-                    reader->ram_n_filled, reader->ram_max_slots, reader->ram_hits, total_ram, hit_pct,
-                    reader->ram_hit_bytes/1024.0/1024.0, reader->ram_prefill_hits,
-                    reader->ram_prefill_bytes/1024.0/1024.0, reader->ram_evictions);
+                LLAMA_LOG_INFO("llama_moe_cache: Tier-2 RAM ClassLRU: %d/%d slots filled (%.2f GiB), decode %zu/%zu hits (%.2f%%, %.2f MiB), prefill %zu hits (%.2f MiB), %zu evictions, %zu rebalances\n",
+                    reader->ram_total_filled(), reader->ram_total_slots(),
+                    reader->ram_alloc_bytes / 1024.0 / 1024.0 / 1024.0,
+                    reader->ram_hits, total_ram, hit_pct,
+                    reader->ram_hit_bytes / 1024.0 / 1024.0,
+                    reader->ram_prefill_hits,
+                    reader->ram_prefill_bytes / 1024.0 / 1024.0,
+                    reader->ram_evictions,
+                    reader->ram_rebalances);
+                if (reader->ram_pools.size() > 1) {
+                    std::string pdesc;
+                    for (size_t i = 0; i < reader->ram_pools.size(); ++i) {
+                        const auto & p = reader->ram_pools[i];
+                        char         buf[96];
+                        snprintf(buf, sizeof(buf), "%s%.3f MiB: %d/%d (%.1f MiB)", i > 0 ? ", " : "",
+                            p.slot_bytes / 1024.0 / 1024.0, p.n_filled, p.n_slots,
+                            p.allocated_bytes() / 1024.0 / 1024.0);
+                        pdesc += buf;
+                    }
+                    LLAMA_LOG_INFO("llama_moe_cache: Tier-2 RAM slabs: %s\n", pdesc.c_str());
+                }
             }
         }
         for (const device & d : devices) {
