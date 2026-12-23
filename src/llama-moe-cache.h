@@ -74,9 +74,13 @@ public:
 
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
 
+    // 0. optional early prefetch anchor for architectures whose router runs before attention/SSM (e.g. NemoChonk)
+    //    returns true if the prefetch split was emitted (pass prefetched=true to build_lookup)
+    bool build_prefetch(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
+
     // 1. the lookup of the selected experts in the cache, built after the expert input and before the expert matmuls
     //    returns no slots if the layer does not read its experts from the cache for this ubatch
-    llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
+    llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts, bool prefetched = false) const;
 
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
     // calls build synchronously; does not retain user_data
@@ -120,6 +124,9 @@ public:
 
     // true if LLAMA_MOE_CACHE_BORROW_VK=1 is set to allow borrowing on bounded-chunk backends (e.g. Vulkan)
     static bool borrow_vk_enabled();
+
+    // true if LLAMA_MOE_CACHE_EARLY_PREFETCH=1 is set to overlap early-router NVMe/SDMA uploads with attention/SSM
+    static bool early_prefetch_enabled();
 
     // the devices that can lend their compute buffer
     std::vector<ggml_backend_t> borrow_backends() const;

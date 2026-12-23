@@ -1,6 +1,7 @@
 #include "models.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-moe-cache.h"
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
@@ -249,10 +250,68 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
     };
 
+    const bool early_prefetch = moe_cache != nullptr && llama_moe_cache::early_prefetch_enabled() &&
+        n_tokens > 0 && n_tokens <= 32 && !cparams.moe_random_routing;
+
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
-        auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
-        auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
+        ggml_tensor * shortcut = nullptr;
+        ggml_tensor * early_logits   = nullptr;
+        ggml_tensor * early_selected = nullptr;
+        ggml_tensor * early_weights  = nullptr;
+        bool          layer_prefetched = false;
+
+        if (early_prefetch && l.hc_moe_read && l.ffn_norm) {
+            // NemoChonk's routed MoE input (shortcut) is read from streams BEFORE attention/GDP.
+            // Compute exact router logits + top-k + weights early and emit a prefetch split anchor
+            // so NVMe Direct I/O and SDMA uploads overlap with build_gdp/build_mqa and shared FFN.
+            shortcut = read(l.hc_moe_read, l.ffn_pre_exp_norm, il);
+            early_logits = build_lora_mm(l.ffn_gate_inp, shortcut);
+            cb(early_logits, "ffn_moe_logits", il);
+
+            const int64_t n_expert      = hparams.n_expert;
+            const int64_t n_expert_used = hparams.n_expert_used(il);
+            ggml_tensor * probs         = ggml_sigmoid(ctx0, early_logits);
+            cb(probs, "ffn_moe_probs", il);
+
+            ggml_tensor * selection_probs = probs;
+            if (l.ffn_exp_probs_b != nullptr) {
+                selection_probs = ggml_add(ctx0, hparams.router_bias_on_logits ? early_logits : probs, l.ffn_exp_probs_b);
+                cb(selection_probs, "ffn_moe_probs_biased", il);
+            }
+
+            early_selected = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used);
+            cb(early_selected->src[0], "ffn_moe_argsort", il);
+            cb(early_selected, "ffn_moe_topk", il);
+
+            probs         = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
+            early_weights = ggml_get_rows(ctx0, probs, early_selected);
+            cb(early_weights, "ffn_moe_weights", il);
+
+            if (hparams.expert_weights_norm) {
+                early_weights             = ggml_reshape_2d(ctx0, early_weights, n_expert_used, n_tokens);
+                ggml_tensor * weights_sum = ggml_sum_rows(ctx0, early_weights);
+                cb(weights_sum, "ffn_moe_weights_sum", il);
+                weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
+                cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
+                early_weights = ggml_div(ctx0, early_weights, weights_sum);
+                cb(early_weights, "ffn_moe_weights_norm", il);
+                early_weights = ggml_reshape_3d(ctx0, early_weights, 1, n_expert_used, n_tokens);
+            }
+            if (hparams.expert_weights_scale != 0.0f && hparams.expert_weights_scale != 1.0f) {
+                early_weights = ggml_scale(ctx0, early_weights, hparams.expert_weights_scale);
+                cb(early_weights, "ffn_moe_weights_scaled", il);
+            }
+            ggml_build_forward_expand(gf, early_weights);
+
+            layer_prefetched = moe_cache->build_prefetch(
+                *this, { il, l.ffn_up_exps, nullptr, l.ffn_down_exps, nullptr, false, false }, early_selected);
+        }
+
+        auto * cur = read(l.hc_attn_read, l.attn_norm, il);
+        if (shortcut == nullptr && l.hc_moe_read) {
+            shortcut = read(l.hc_moe_read, l.ffn_pre_exp_norm, il);
+        }
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
         if (hparams.is_recr(il)) {
@@ -264,7 +323,37 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         if (l.ffn_norm) {
             cur = read(l.hc_ffn_read, l.ffn_norm, il);
             if (shortcut) {
-                cur = build_moe(cur, shortcut, il);
+                if (early_selected != nullptr && early_weights != nullptr) {
+                    // Schedule shared FFN and latent_down inside the pre-MoE split so they overlap
+                    // with background NVMe Direct I/O and SDMA expert transfers.
+                    auto * shared = build_ffn(cur,
+                            l.ffn_up_shexp,   nullptr,
+                            nullptr,          nullptr,
+                            l.ffn_down_shexp, nullptr,
+                            nullptr,
+                            LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+                    ggml_build_forward_expand(gf, shared);
+
+                    auto * latent = build_lora_mm(l.ffn_latent_down, shortcut);
+                    ggml_build_forward_expand(gf, latent);
+
+                    latent = build_moe_ffn(latent,
+                            l.ffn_gate_inp,
+                            l.ffn_up_exps,
+                            nullptr,
+                            l.ffn_down_exps,
+                            l.ffn_exp_probs_b,
+                            hparams.n_expert, hparams.n_expert_used(il),
+                            LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
+                            hparams.expert_weights_scale,
+                            (llama_expert_gating_func_type) hparams.expert_gating_func,
+                            il, early_logits, nullptr, early_selected, nullptr, 1e-5f,
+                            early_weights, layer_prefetched);
+                    latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
+                    cur    = ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
+                } else {
+                    cur = build_moe(cur, shortcut, il);
+                }
             } else {
                 cur = build_ffn(cur,
                         l.ffn_up,   nullptr,

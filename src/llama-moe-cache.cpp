@@ -1224,9 +1224,10 @@ struct moe_cache_reader {
         ggml_tensor   * dst;
         size_t          dst_offs;
         const uint8_t * src;
-        size_t          skew;      // of src in buf
-        size_t          n;         // bytes uploaded
-        uint8_t         admit_ram; // 0 = none, 1 = cold-fill only (no eviction), 2 = full LRU admit
+        size_t          skew;       // of src in buf
+        size_t          n;          // bytes uploaded
+        uint8_t         admit_ram;  // 0 = none, 1 = cold-fill only (no eviction), 2 = full LRU admit
+        bool            direct_set; // true: worker copies p.buf directly into host-coherent ReBAR VRAM after read_piece
     };
 
     struct ram_copy {
@@ -1250,12 +1251,27 @@ struct moe_cache_reader {
         std::vector<slot> slots;
         std::array<event_group, n_event_groups> groups = {};
         size_t next = 0; // slot of the next piece (always a multiple of event_group_size)
+        bool   needs_sync = false; // true if slots were submitted without a trailing backend event
     };
 
     std::vector<file> files;
     std::unordered_map<ggml_backend_t, stage> stages;
     bool   ok    = true; // false after a failed read, then the uploads read through mmap
     size_t bytes = 0;    // read with direct I/O
+
+    // two-stage async prefetch state (begin_upload -> GPU Split A -> finish_upload)
+    bool           pending_active     = false;
+    bool           pending_direct_set = false;
+    ggml_backend_t pending_backend    = nullptr;
+    size_t         pending_n_disp     = 0;
+
+    // optional microsecond profiling (LLAMA_MOE_CACHE_PROFILE=1)
+    bool     prof_enabled      = false;
+    uint64_t prof_ram_copy_ns  = 0;
+    uint64_t prof_nvme_wait_ns = 0;
+    uint64_t prof_nvme_up_ns   = 0;
+    uint64_t prof_pref_calls   = 0;
+    uint64_t prof_pref_nvme    = 0;
 
     struct ram_size_spec {
         size_t elem_bytes;
@@ -1960,7 +1976,28 @@ struct moe_cache_reader {
 #endif
     }
 
+    void abort_pending() {
+        if (!pending_active) {
+            return;
+        }
+        if (pending_n_disp > 0) {
+            std::unique_lock<std::mutex> lock(mutex);
+            cv_done.wait(lock, [&] {
+                for (size_t i = 0; i < pending_n_disp; ++i) {
+                    if (state[i] == 0) {
+                        return false;
+                    }
+                }
+                return true;
+            });
+        }
+        pending_active  = false;
+        pending_backend = nullptr;
+        pending_n_disp  = 0;
+    }
+
     ~moe_cache_reader() {
+        abort_pending();
         {
             std::lock_guard<std::mutex> lock(mutex);
             stop = true;
@@ -2080,29 +2117,21 @@ struct moe_cache_reader {
 #else
             const bool res = read_piece(p);
 #endif
+            if (res && p.direct_set) {
+                ggml_backend_tensor_set(p.dst, p.buf + p.skew, p.dst_offs, p.n);
+            }
             lock.lock();
             state[i] = res ? 1 : 2;
             cv_done.notify_all();
         }
     }
 
-    // the ranges outside of the mappings with direct I/O are uploaded from their source
-    void upload(ggml_backend_t backend, const std::vector<range> & ranges, bool admit_ram = false) {
-        const auto it = stages.find(backend);
-        if (!ok || it == stages.end()) {
-            for (const range & r : ranges) {
-                ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
-            }
-            return;
-        }
-        stage & st = it->second;
+    void prepare_ranges(const std::vector<range> & ranges, bool admit_ram) {
         ram_batch_id++;
-
-        // the workers are idle between uploads
         pieces.clear();
         ram_copies.clear();
-        const bool               use_ram = ram_enabled();
-        std::vector<size_t>      cold_budget(ram_pools.size(), 0);
+        const bool          use_ram = ram_enabled();
+        std::vector<size_t> cold_budget(ram_pools.size(), 0);
         if (!admit_ram && use_ram) {
             const size_t global_rem = (!ram_capped && ram_budget_bytes > ram_alloc_bytes) ? (ram_budget_bytes - ram_alloc_bytes) : 0;
             for (size_t pi = 0; pi < ram_pools.size(); ++pi) {
@@ -2124,13 +2153,13 @@ struct moe_cache_reader {
                 return;
             }
             for (size_t done = 0; done < sz; ) {
-                const size_t offs   = (src - f->addr) + done;
-                const size_t skew   = offs & (f->align - 1);
-                const size_t n      = std::min(sz - done, slot_size - skew);
-                const size_t n_read = GGML_PAD(skew + n, f->align);
-                const size_t start  = offs - skew;
-                const uint8_t admit = (admit_mode != 0 && use_ram && done == 0 && n == sz && sz <= ram_max_slot_bytes) ? admit_mode : 0;
-                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, dst, dst_offs + done, src + done, skew, n, admit });
+                const size_t  offs   = (src - f->addr) + done;
+                const size_t  skew   = offs & (f->align - 1);
+                const size_t  n      = std::min(sz - done, slot_size - skew);
+                const size_t  n_read = GGML_PAD(skew + n, f->align);
+                const size_t  start  = offs - skew;
+                const uint8_t admit  = (admit_mode != 0 && use_ram && done == 0 && n == sz && sz <= ram_max_slot_bytes) ? admit_mode : 0;
+                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, dst, dst_offs + done, src + done, skew, n, admit, false });
                 done += n;
             }
         };
@@ -2187,12 +2216,236 @@ struct moe_cache_reader {
                 queue_direct(r.dst, r.offs, r.src, r.size, mode);
             }
         }
+    }
+
+    size_t dispatch_window(ggml_backend_t backend, stage & st, size_t n_disp, size_t limit) {
+        size_t dispatched = 0;
+        while (ok && n_disp < limit) {
+            const size_t  slot_idx = (st.next + n_disp) % st.slots.size();
+            const size_t  grp_idx  = slot_idx / event_group_size;
+            event_group & grp      = st.groups[grp_idx];
+            if (grp.busy) {
+                if (grp.event) {
+                    ggml_backend_event_synchronize(grp.event);
+                } else {
+                    ggml_backend_synchronize(backend);
+                }
+                grp.busy = false;
+            }
+            pieces[n_disp].buf = st.slots[slot_idx].data;
+            n_disp++;
+            dispatched++;
+        }
+        if (dispatched > 0) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                n_ready = n_disp;
+            }
+            cv_work.notify_all();
+        }
+        return n_disp;
+    }
+
+    static bool backend_supports_direct_rebar_set(ggml_backend_t backend) {
+        const char * name = ggml_backend_name(backend);
+        return name != nullptr && std::strncmp(name, "Vulkan", 6) == 0;
+    }
+
+    void begin_upload(ggml_backend_t backend, const std::vector<range> & ranges, bool admit_ram, bool backend_synced) {
+        abort_pending();
+        const bool direct_set = backend_supports_direct_rebar_set(backend);
+        const auto it = stages.find(backend);
+        if (!ok || it == stages.end()) {
+            pieces.clear();
+            ram_copies.clear();
+            for (const range & r : ranges) {
+                ram_copies.push_back({ r.dst, r.offs, r.src, r.size });
+            }
+            pending_active     = true;
+            pending_direct_set = direct_set;
+            pending_backend    = backend;
+            pending_n_disp     = 0;
+            return;
+        }
+        stage & st = it->second;
+        if (backend_synced) {
+            st.needs_sync = false;
+        }
+        prepare_ranges(ranges, admit_ram);
+        if (direct_set) {
+            for (piece & p : pieces) {
+                p.direct_set = true;
+            }
+        }
+        pending_active     = true;
+        pending_direct_set = direct_set;
+        pending_backend    = backend;
+        pending_n_disp     = 0;
+        if (prof_enabled) {
+            prof_pref_calls++;
+            if (!pieces.empty()) {
+                prof_pref_nvme++;
+            }
+        }
+        if (pieces.empty()) {
+            return;
+        }
+        if (st.needs_sync) {
+            ggml_backend_synchronize(backend);
+            st.needs_sync = false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            state.assign(pieces.size(), 0);
+            n_ready = 0;
+            n_taken = 0;
+        }
+        pending_n_disp = dispatch_window(backend, st, 0, std::min(pieces.size(), st.slots.size()));
+    }
+
+    void finish_upload(ggml_backend_t backend) {
+        if (!pending_active) {
+            return;
+        }
+        GGML_ASSERT(pending_backend == backend);
+        using steady_clock = std::chrono::steady_clock;
+        const bool direct_set = pending_direct_set;
+
+        if (!ram_copies.empty()) {
+            steady_clock::time_point t0;
+            if (prof_enabled) {
+                t0 = steady_clock::now();
+            }
+            for (const ram_copy & rc : ram_copies) {
+                if (direct_set) {
+                    // Direct host-coherent ReBAR write straight to static VRAM banks while Split A runs on compute_queue.
+                    ggml_backend_tensor_set(rc.dst, rc.src, rc.dst_offs, rc.size);
+                } else {
+                    ggml_backend_tensor_set_async(backend, rc.dst, rc.src, rc.dst_offs, rc.size);
+                }
+            }
+            if (prof_enabled) {
+                prof_ram_copy_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(steady_clock::now() - t0).count();
+            }
+        }
 
         if (pieces.empty()) {
+            pending_active  = false;
+            pending_backend = nullptr;
+            pending_n_disp  = 0;
+            return;
+        }
+
+        const auto it = stages.find(backend);
+        GGML_ASSERT(it != stages.end());
+        stage & st = it->second;
+
+        size_t     n_disp        = pending_n_disp;
+        const bool single_window = pieces.size() <= st.slots.size();
+        bool       group_used    = false;
+        bool       any_slot_used = false;
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            if (i > 0 && (i % event_group_size) == 0 && !single_window) {
+                const size_t disp_limit = std::min(pieces.size(), (i / event_group_size) * event_group_size + st.slots.size());
+                n_disp = dispatch_window(backend, st, n_disp, disp_limit);
+                group_used = false;
+            }
+
+            const piece & p = pieces[i];
+            if (p.buf != nullptr) {
+                steady_clock::time_point tw0;
+                if (prof_enabled) {
+                    tw0 = steady_clock::now();
+                }
+                std::unique_lock<std::mutex> lock(mutex);
+                cv_done.wait(lock, [&] { return state[i] != 0; });
+                if (state[i] == 2 && ok) {
+                    LLAMA_LOG_WARN("%s: direct I/O read failed, reading the experts through mmap from now on\n", __func__);
+                    ok = false;
+                }
+                if (prof_enabled) {
+                    prof_nvme_wait_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(steady_clock::now() - tw0).count();
+                }
+            }
+            steady_clock::time_point tu0;
+            if (prof_enabled) {
+                tu0 = steady_clock::now();
+            }
+            if (p.buf != nullptr && state[i] == 1) {
+                if (!p.direct_set) {
+                    ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
+                    group_used    = true;
+                    any_slot_used = true;
+                }
+                bytes += p.n;
+                if (p.admit_ram == 2) {
+                    ram_insert(p.src, p.buf + p.skew, p.n, true);
+                } else if (p.admit_ram == 1) {
+                    ram_insert(p.src, p.buf + p.skew, p.n, false);
+                }
+            } else {
+                if (direct_set) {
+                    ggml_backend_tensor_set(p.dst, p.src, p.dst_offs, p.n);
+                } else {
+                    ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
+                }
+            }
+
+            if (!direct_set && !single_window && ((i + 1) % event_group_size == 0 || i + 1 == pieces.size()) && group_used) {
+                const size_t  grp_idx = ((st.next + i) % st.slots.size()) / event_group_size;
+                event_group & grp     = st.groups[grp_idx];
+                if (grp.event) {
+                    ggml_backend_event_record(grp.event, backend);
+                }
+                grp.busy   = true;
+                group_used = false;
+            }
+            if (prof_enabled) {
+                prof_nvme_up_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(steady_clock::now() - tu0).count();
+            }
+        }
+
+        if (!direct_set && single_window && any_slot_used) {
+            st.needs_sync = true;
+        }
+        const size_t used_groups = (n_disp + event_group_size - 1) / event_group_size;
+        st.next                  = (st.next + used_groups * event_group_size) % st.slots.size();
+        pending_active           = false;
+        pending_backend          = nullptr;
+        pending_n_disp           = 0;
+    }
+
+    // the ranges outside of the mappings with direct I/O are uploaded from their source
+    void upload(ggml_backend_t backend, const std::vector<range> & ranges, bool admit_ram = false) {
+        abort_pending();
+        const auto it = stages.find(backend);
+        if (!ok || it == stages.end()) {
+            for (const range & r : ranges) {
+                ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+            }
+            return;
+        }
+        stage & st = it->second;
+        using steady_clock = std::chrono::steady_clock;
+
+        prepare_ranges(ranges, admit_ram);
+
+        if (pieces.empty()) {
+            steady_clock::time_point t0;
+            if (prof_enabled && admit_ram) {
+                t0 = steady_clock::now();
+            }
             for (const ram_copy & rc : ram_copies) {
                 ggml_backend_tensor_set_async(backend, rc.dst, rc.src, rc.dst_offs, rc.size);
             }
+            if (prof_enabled && admit_ram) {
+                prof_ram_copy_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(steady_clock::now() - t0).count();
+            }
             return;
+        }
+        if (st.needs_sync) {
+            ggml_backend_synchronize(backend);
+            st.needs_sync = false;
         }
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -2202,38 +2455,19 @@ struct moe_cache_reader {
         }
 
         // pre-dispatch the initial window of direct I/O pieces before uploading Tier-2 RAM hits so NVMe reads overlap with PCIe uploads
-        size_t n_disp = 0;
-        auto dispatch_up_to = [&](size_t limit) {
-            size_t dispatched = 0;
-            while (ok && n_disp < limit) {
-                const size_t slot_idx = (st.next + n_disp) % st.slots.size();
-                const size_t grp_idx  = slot_idx / event_group_size;
-                event_group & grp     = st.groups[grp_idx];
-                if (grp.busy) {
-                    if (grp.event) {
-                        ggml_backend_event_synchronize(grp.event);
-                    } else {
-                        ggml_backend_synchronize(backend);
-                    }
-                    grp.busy = false;
-                }
-                pieces[n_disp].buf = st.slots[slot_idx].data;
-                n_disp++;
-                dispatched++;
-            }
-            if (dispatched > 0) {
-                {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    n_ready = n_disp;
-                }
-                cv_work.notify_all();
-            }
-        };
+        size_t n_disp = dispatch_window(backend, st, 0, std::min(pieces.size(), st.slots.size()));
 
-        dispatch_up_to(std::min(pieces.size(), st.slots.size()));
-
-        for (const ram_copy & rc : ram_copies) {
-            ggml_backend_tensor_set_async(backend, rc.dst, rc.src, rc.dst_offs, rc.size);
+        if (!ram_copies.empty()) {
+            steady_clock::time_point t0;
+            if (prof_enabled && admit_ram) {
+                t0 = steady_clock::now();
+            }
+            for (const ram_copy & rc : ram_copies) {
+                ggml_backend_tensor_set_async(backend, rc.dst, rc.src, rc.dst_offs, rc.size);
+            }
+            if (prof_enabled && admit_ram) {
+                prof_ram_copy_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(steady_clock::now() - t0).count();
+            }
         }
 
         // keep up to n_slots reads in flight; synchronize and record events per 8-slot (16 MiB) quarter-ring group
@@ -2241,18 +2475,29 @@ struct moe_cache_reader {
         for (size_t i = 0; i < pieces.size(); ++i) {
             if (i > 0 && (i % event_group_size) == 0) {
                 const size_t disp_limit = std::min(pieces.size(), (i / event_group_size) * event_group_size + st.slots.size());
-                dispatch_up_to(disp_limit);
+                n_disp = dispatch_window(backend, st, n_disp, disp_limit);
                 group_used = false;
             }
 
             const piece & p = pieces[i];
             if (p.buf != nullptr) {
+                steady_clock::time_point tw0;
+                if (prof_enabled && admit_ram) {
+                    tw0 = steady_clock::now();
+                }
                 std::unique_lock<std::mutex> lock(mutex);
                 cv_done.wait(lock, [&] { return state[i] != 0; });
                 if (state[i] == 2 && ok) {
                     LLAMA_LOG_WARN("%s: direct I/O read failed, reading the experts through mmap from now on\n", __func__);
                     ok = false;
                 }
+                if (prof_enabled && admit_ram) {
+                    prof_nvme_wait_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(steady_clock::now() - tw0).count();
+                }
+            }
+            steady_clock::time_point tu0;
+            if (prof_enabled && admit_ram) {
+                tu0 = steady_clock::now();
             }
             if (p.buf != nullptr && state[i] == 1) {
                 ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
@@ -2275,6 +2520,9 @@ struct moe_cache_reader {
                 }
                 grp.busy   = true;
                 group_used = false;
+            }
+            if (prof_enabled && admit_ram) {
+                prof_nvme_up_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(steady_clock::now() - tu0).count();
             }
         }
 
@@ -2500,12 +2748,27 @@ struct llama_moe_cache::impl {
         } dev;
     };
 
+    enum layer_map_kind : uint8_t {
+        MAP_SLOT     = 0,
+        MAP_PREFETCH = 1,
+        MAP_COMMIT   = 2,
+    };
+
+    struct layer_map_entry {
+        int32_t il;
+        bool    has_cpu;
+        uint8_t kind;
+    };
+
     struct layer {
         int32_t ig = -1;                    // -1 if the layer is not cached
         int32_t phys_il = -1;               // canonical physical layer index (deduplicates looped virtual layers)
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
         ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
+        ggml_tensor * slot_map_dev   = nullptr; // I32 [1, n_expert] in device weights buffer (for early-prefetch Split B)
+        ggml_tensor * prefetch_token = nullptr; // I32 [1, n_expert] host weight trigger for Split A prefetch
+        ggml_tensor * commit_token   = nullptr; // I32 [1, n_expert] host weight trigger for Split B commit
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
@@ -2546,7 +2809,35 @@ struct llama_moe_cache::impl {
     // host experts -> cached experts, one binding for each device that caches them
     // the layers that share their experts (e.g. the loop passes of inkling2_loop) can be on different devices with a layer split
     std::unordered_map<const ggml_tensor *, std::vector<binding>> bindings;
-    std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
+    std::unordered_map<const ggml_tensor *, layer_map_entry> layer_of; // slot/prefetch/commit map -> layer
+
+    bool early_prefetch = false;
+
+    struct pending_prefetch_state {
+        bool           active      = false;
+        int32_t        il          = -1;
+        ggml_backend_t backend     = nullptr;
+        size_t         n_hit       = 0;
+        size_t         n_fills     = 0;
+        size_t         n_cpu       = 0;
+        size_t         n_ids       = 0;
+        size_t         bytes       = 0;
+        bool           used_reader = false;
+        std::vector<moe_cache_reader::range> direct_uploads;
+    } pending_pref;
+
+    struct profile_stats {
+        bool     enabled      = false;
+        uint64_t calls_normal = 0;
+        uint64_t calls_stage1 = 0;
+        uint64_t calls_stage2 = 0;
+        uint64_t sync_ns      = 0;
+        uint64_t plan_ns      = 0;
+        uint64_t upload_ns    = 0;
+        uint64_t stage1_ns    = 0;
+        uint64_t stage2_ns    = 0;
+        uint64_t slot_map_ns  = 0;
+    } prof;
 
     std::vector<int32_t> ids;
     std::vector<moe_cache_lru::fill> fills;
@@ -2859,6 +3150,10 @@ struct llama_moe_cache::impl {
         if (const char * path = getenv("LLAMA_MOE_CACHE_EVICT_WEIGHTS"); path != nullptr && *path != '\0') {
             evict.load(path, (int32_t) model.layers.size(), n_embd, (int32_t) model.hparams.n_expert);
         }
+        early_prefetch = llama_moe_cache::early_prefetch_enabled();
+        if (const char * env_prof = getenv("LLAMA_MOE_CACHE_PROFILE"); env_prof != nullptr && *env_prof != '\0') {
+            prof.enabled = atoi(env_prof) != 0;
+        }
         // small ubatches look up and fill the cache within the graph (see build_lookup), but not with Hadamard-folded experts,
         // and the trace needs the selected experts on the host
         // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
@@ -2890,8 +3185,8 @@ struct llama_moe_cache::impl {
             for (const auto & rows : g.scale_rows) {
                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
             }
-            n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar;
-            n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
+            n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar + (early_prefetch ? g.layers.size() : 0);
+            n_tensors_host  += g.layers.size()*((n_zero > 0 ? 3 : 1) + (early_prefetch ? 2 : 0)); // slot maps, CPU map, and early-prefetch triggers
         }
         if (n_tensors_host == 0) {
             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
@@ -2966,12 +3261,28 @@ struct llama_moe_cache::impl {
                 }
                 l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
-                layer_of[l.slot_map] = { il, false };
+                layer_of[l.slot_map] = { il, false, MAP_SLOT };
                 buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
+                if (early_prefetch) {
+                    l.slot_map_dev = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                    ggml_format_name(l.slot_map_dev, "moe_cache.slot_map_dev-%d", il);
+                    const size_t dev_align = ggml_backend_buft_get_alignment(devices[g.id].buft);
+                    devices[g.id].buf_size += GGML_PAD(ggml_nbytes(l.slot_map_dev), dev_align);
+
+                    l.prefetch_token = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                    ggml_format_name(l.prefetch_token, "moe_cache.prefetch-%d", il);
+                    layer_of[l.prefetch_token] = { il, false, MAP_PREFETCH };
+                    buf_host_size += GGML_PAD(ggml_nbytes(l.prefetch_token), alignment_host);
+
+                    l.commit_token = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                    ggml_format_name(l.commit_token, "moe_cache.commit-%d", il);
+                    layer_of[l.commit_token] = { il, false, MAP_COMMIT };
+                    buf_host_size += GGML_PAD(ggml_nbytes(l.commit_token), alignment_host);
+                }
                 if (n_zero > 0) {
                     l.slot_map_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.slot_map_cpu, "moe_cache.slot_map_cpu-%d", il);
-                    layer_of[l.slot_map_cpu] = { il, true };
+                    layer_of[l.slot_map_cpu] = { il, true, MAP_SLOT };
                     buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map_cpu), alignment_host);
                     l.cpu_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.cpu_map, "moe_cache.cpu_map-%d", il);
@@ -3028,10 +3339,13 @@ struct llama_moe_cache::impl {
         for (size_t il = 0; il < layers.size(); ++il) {
             const int32_t pil = layers[il].phys_il;
             if (pil >= 0 && pil != (int32_t) il && layers[pil].ig >= 0) {
-                layers[il].ig            = layers[pil].ig;
-                layers[il].slot_map      = layers[pil].slot_map;
-                layers[il].slot_map_cpu  = layers[pil].slot_map_cpu;
-                layers[il].cpu_map       = layers[pil].cpu_map;
+                layers[il].ig             = layers[pil].ig;
+                layers[il].slot_map       = layers[pil].slot_map;
+                layers[il].slot_map_cpu   = layers[pil].slot_map_cpu;
+                layers[il].cpu_map        = layers[pil].cpu_map;
+                layers[il].slot_map_dev   = layers[pil].slot_map_dev;
+                layers[il].prefetch_token = layers[pil].prefetch_token;
+                layers[il].commit_token   = layers[pil].commit_token;
             }
         }
 
@@ -3111,6 +3425,8 @@ struct llama_moe_cache::impl {
                     reader = std::make_unique<moe_cache_reader>(model, cache_backends, ram_specs);
                     if (reader->stages.empty()) {
                         reader.reset();
+                    } else {
+                        reader->prof_enabled = prof.enabled;
                     }
                 }
             }
@@ -3336,6 +3652,9 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+        if (reader) {
+            reader->abort_pending();
+        }
         // the device is done after the downloads, also with the calls of serve()
         for (group & g : groups) {
             download(g);
@@ -4125,9 +4444,11 @@ struct llama_moe_cache::impl {
         if (it == layer_of.end()) {
             return false;
         }
-        const int32_t il      = it->second.first;
+        using steady_clock = std::chrono::steady_clock;
+        const int32_t il      = it->second.il;
         const int32_t pil     = layers[il].phys_il >= 0 ? layers[il].phys_il : il;
-        const bool    has_cpu = it->second.second;
+        const bool    has_cpu = it->second.has_cpu;
+        const uint8_t kind    = it->second.kind;
         layer & l = layers[il];
         group & g = groups[l.ig];
 
@@ -4137,6 +4458,73 @@ struct llama_moe_cache::impl {
         // no layer of the group is looked up on the device in this graph (see lookup_in_graph), and the host has the state of the cache (see input)
         GGML_ASSERT(!g.dev.dev_newer);
         g.dev.host_newer = true;
+
+        // Stage 2 of early-router prefetch: runs while Split A (attention/GDP + shared FFN) executes on GPU.
+        // Only writes to static weights buffer d.buf (banks + slot_map_dev), never touching compute-buffer dst.
+        if (kind == MAP_COMMIT) {
+            steady_clock::time_point t_s2;
+            if (prof.enabled) {
+                t_s2 = steady_clock::now();
+                prof.calls_stage2++;
+            }
+            GGML_ASSERT(pending_pref.active && pending_pref.il == il && pending_pref.backend == backend);
+            const bool direct_set = moe_cache_reader::backend_supports_direct_rebar_set(backend);
+            if (pending_pref.used_reader && reader) {
+                reader->finish_upload(backend);
+            } else {
+                for (const auto & r : pending_pref.direct_uploads) {
+                    if (direct_set) {
+                        ggml_backend_tensor_set(r.dst, r.src, r.offs, r.size);
+                    } else {
+                        ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+                    }
+                }
+                pending_pref.direct_uploads.clear();
+            }
+            steady_clock::time_point t_sm;
+            if (prof.enabled) {
+                t_sm = steady_clock::now();
+            }
+            GGML_ASSERT(l.slot_map_dev != nullptr);
+            if (direct_set) {
+                ggml_backend_tensor_set(l.slot_map_dev, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+            } else {
+                ggml_backend_tensor_set_async(backend, l.slot_map_dev, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+            }
+            if (prof.enabled) {
+                const auto now = steady_clock::now();
+                prof.slot_map_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(now - t_sm).count();
+                prof.stage2_ns   += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(now - t_s2).count();
+            }
+
+            stats & st = pending_pref.n_ids <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+            st.hits   += pending_pref.n_hit;
+            st.misses += pending_pref.n_fills + pending_pref.n_cpu;
+            st.cpu    += pending_pref.n_cpu;
+            st.bytes  += pending_pref.bytes;
+
+            pending_pref.active = false;
+            return true;
+        }
+
+        // Clean up any abandoned prefetch before starting a new lookup/prefetch.
+        if (pending_pref.active) {
+            if (reader) {
+                reader->abort_pending();
+            }
+            pending_pref.direct_uploads.clear();
+            pending_pref.active = false;
+        }
+
+        steady_clock::time_point t_start;
+        if (prof.enabled) {
+            t_start = steady_clock::now();
+            if (kind == MAP_PREFETCH) {
+                prof.calls_stage1++;
+            } else {
+                prof.calls_normal++;
+            }
+        }
 
         // the get_rows that looks up the slots of the selected experts
         const int n_nodes = ggml_graph_n_nodes(graph);
@@ -4169,9 +4557,9 @@ struct llama_moe_cache::impl {
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
 
-        const bool          do_evict_refresh = evict.enabled && n_tokens <= max_in_graph && evict.should_refresh(il);
+        const bool          do_evict_refresh = kind == MAP_SLOT && evict.enabled && n_tokens <= max_in_graph && evict.should_refresh(il);
         const ggml_tensor * h_in             = nullptr;
-        if (htrace != nullptr || do_evict_refresh) {
+        if (kind == MAP_SLOT && (htrace != nullptr || do_evict_refresh)) {
             h_in = find_moe_hidden_input(backend, lookup, graph, n_tokens);
             if (htrace != nullptr) {
                 if (h_in != nullptr) {
@@ -4197,14 +4585,19 @@ struct llama_moe_cache::impl {
         }
 
         ggml_backend_synchronize(backend);
+        steady_clock::time_point t_after_sync;
+        if (prof.enabled) {
+            t_after_sync = steady_clock::now();
+            prof.sync_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t_after_sync - t_start).count();
+        }
 
         if (trace != nullptr) {
             write_trace(il, n_used);
         }
-        if (htrace != nullptr && h_in != nullptr) {
+        if (kind == MAP_SLOT && htrace != nullptr && h_in != nullptr) {
             write_htrace(il, n_tokens, n_used);
         }
-        if (evict.enabled && n_tokens <= max_in_graph && il < evict.n_layers) {
+        if (kind == MAP_SLOT && evict.enabled && n_tokens <= max_in_graph && il < evict.n_layers) {
             if (do_evict_refresh && h_in != nullptr) {
                 const float * h_last = htrace != nullptr
                     ? (htrace_h_f32.data() + (size_t) (n_tokens - 1) * (size_t) n_embd)
@@ -4242,6 +4635,66 @@ struct llama_moe_cache::impl {
                 cpu_map[f.expert] = f.expert;
                 l.cpu_experts.push_back(f.expert);
             }
+        }
+        steady_clock::time_point t_after_plan;
+        if (prof.enabled) {
+            t_after_plan = steady_clock::now();
+            prof.plan_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t_after_plan - t_after_sync).count();
+        }
+
+        // Stage 1 of early-router prefetch: dispatch NVMe Direct I/O worker threads non-blocking and return immediately
+        // so Split A (attention/GDP + shared FFN) starts executing on Vulkan0 while NVMe reads proceed in parallel.
+        if (kind == MAP_PREFETCH) {
+            size_t bytes = 0;
+            uploads.clear();
+            pending_pref.direct_uploads.clear();
+            bool used_reader = false;
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w           = l.experts[ip];
+                ggml_tensor *       bank        = g.banks[ip];
+                const size_t        expert_size = w->nb[2];
+                const bool          use_reader  = reader && !pins.has(w);
+                for (size_t i = 0; i < fills.size();) {
+                    size_t n = 1;
+                    while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                        n++;
+                    }
+                    const uint8_t * src_ptr = (const uint8_t *) w->data + fills[i].expert*expert_size;
+                    if (use_reader) {
+                        uploads.push_back({ bank, fills[i].slot*expert_size, src_ptr, n*expert_size, expert_size });
+                        used_reader = true;
+                    } else {
+                        pending_pref.direct_uploads.push_back({ bank, fills[i].slot*expert_size, src_ptr, n*expert_size, expert_size });
+                    }
+                    bytes += n*expert_size;
+                    i += n;
+                }
+            }
+            if (used_reader && reader) {
+                reader->begin_upload(backend, uploads, true, /*backend_synced=*/true);
+                uploads.clear();
+            } else if (reader) {
+                // Keep reader slot sync flag accurate even when this layer had 0 fills
+                const auto it_st = reader->stages.find(backend);
+                if (it_st != reader->stages.end()) {
+                    it_st->second.needs_sync = false;
+                }
+            }
+
+            pending_pref.active      = true;
+            pending_pref.il          = il;
+            pending_pref.backend     = backend;
+            pending_pref.n_hit       = n_hit;
+            pending_pref.n_fills     = fills.size();
+            pending_pref.n_cpu       = cpu.size();
+            pending_pref.n_ids       = ids.size();
+            pending_pref.bytes       = bytes;
+            pending_pref.used_reader = used_reader;
+
+            if (prof.enabled) {
+                prof.stage1_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(steady_clock::now() - t_after_plan).count();
+            }
+            return true;
         }
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
@@ -4283,6 +4736,11 @@ struct llama_moe_cache::impl {
             reader->upload(backend, uploads, true);
             uploads.clear();
         }
+        steady_clock::time_point t_after_up;
+        if (prof.enabled) {
+            t_after_up = steady_clock::now();
+            prof.upload_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t_after_up - t_after_plan).count();
+        }
 
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
         st.hits   += n_hit;
@@ -4292,6 +4750,9 @@ struct llama_moe_cache::impl {
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+        if (prof.enabled) {
+            prof.slot_map_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(steady_clock::now() - t_after_up).count();
+        }
 
         return true;
     }
@@ -4801,6 +5262,30 @@ struct llama_moe_cache::impl {
                     groups[d.borrow.ig].layers.size(), groups[d.borrow.ig].n_slots, (long long) d.n_fill);
             }
         }
+        if (prof.enabled) {
+            const uint64_t tot_calls = prof.calls_normal + prof.calls_stage1;
+            const double   div       = tot_calls > 0 ? (double) tot_calls / 28.0 : 1.0; // approx tokens (28 MoE layers)
+            LLAMA_LOG_INFO(
+                "llama_moe_cache: profile (normal=%llu, stage1=%llu, stage2=%llu): "
+                "sync=%.2f ms (%.2f/28), plan=%.2f ms (%.2f/28), upload=%.2f ms (%.2f/28), "
+                "stage1=%.2f ms (%.2f/28), stage2=%.2f ms (%.2f/28), slot_map=%.2f ms (%.2f/28)\n",
+                (unsigned long long) prof.calls_normal, (unsigned long long) prof.calls_stage1, (unsigned long long) prof.calls_stage2,
+                prof.sync_ns / 1e6, prof.sync_ns / 1e6 / div,
+                prof.plan_ns / 1e6, prof.plan_ns / 1e6 / div,
+                prof.upload_ns / 1e6, prof.upload_ns / 1e6 / div,
+                prof.stage1_ns / 1e6, prof.stage1_ns / 1e6 / div,
+                prof.stage2_ns / 1e6, prof.stage2_ns / 1e6 / div,
+                prof.slot_map_ns / 1e6, prof.slot_map_ns / 1e6 / div);
+            if (reader) {
+                LLAMA_LOG_INFO(
+                    "llama_moe_cache: reader profile (pref_calls=%llu, pref_nvme=%llu): "
+                    "ram_copy=%.2f ms (%.2f/28), nvme_wait=%.2f ms (%.2f/28), nvme_up=%.2f ms (%.2f/28)\n",
+                    (unsigned long long) reader->prof_pref_calls, (unsigned long long) reader->prof_pref_nvme,
+                    reader->prof_ram_copy_ns / 1e6, reader->prof_ram_copy_ns / 1e6 / div,
+                    reader->prof_nvme_wait_ns / 1e6, reader->prof_nvme_wait_ns / 1e6 / div,
+                    reader->prof_nvme_up_ns / 1e6, reader->prof_nvme_up_ns / 1e6 / div);
+            }
+        }
         if (evict.enabled) {
             LLAMA_LOG_INFO("llama_moe_cache: evict (lin_i8): R=%d, W=%d, alpha=%.1f, beta=%.2f, avx2=%d, refreshes=%llu, victims=%llu, ema_resets=%llu\n",
                 evict.refresh_every, evict.scan_w, evict.alpha, evict.beta, evict.use_avx2 ? 1 : 0,
@@ -4863,7 +5348,56 @@ void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tenso
     ggml_backend_sched_set_tensor_backend(g.sched, mm, backend);
 }
 
-llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
+bool llama_moe_cache::build_prefetch(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
+    if (!pimpl->early_prefetch || pimpl->htrace != nullptr || pimpl->evict.enabled || pimpl->n_zero > 0) {
+        return false;
+    }
+    const int32_t il = layer.il;
+    if (il < 0 || il >= (int32_t) pimpl->layers.size()) {
+        return false;
+    }
+    const int32_t ig = pimpl->layers[il].ig;
+    if (ig < 0 || pimpl->is_borrowed(ig) || pimpl->lookup_in_graph(g, ig)) {
+        return false;
+    }
+    const auto & grp = pimpl->groups[ig];
+    const auto & l   = pimpl->layers[il];
+    if (!grp.host || l.prefetch_token == nullptr || l.commit_token == nullptr || l.slot_map_dev == nullptr) {
+        return false;
+    }
+    if (std::any_of(grp.scale_rows.begin(), grp.scale_rows.end(), [](const auto & rows) { return rows[0] > 0 || rows[1] > 0; })) {
+        return false;
+    }
+    if (pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], false) == nullptr) {
+        return false;
+    }
+    for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
+        if (w == nullptr) {
+            continue;
+        }
+        if (pimpl->get_experts(w, il) == nullptr) {
+            return false;
+        }
+    }
+
+    ggml_context * ctx0 = g.ctx0;
+    ggml_tensor *  ids  = selected_experts;
+    if (!ggml_is_contiguous(ids)) {
+        ids = ggml_cont(ctx0, ids);
+    }
+    ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+
+    ggml_tensor * pref = ggml_get_rows(ctx0, l.prefetch_token, ids);
+    if (!ggml_backend_supports_op(pimpl->backend(il), pref)) {
+        return false;
+    }
+    ggml_backend_sched_set_tensor_backend(g.sched, pref, pimpl->backend(il));
+    pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
+    ggml_build_forward_expand(g.gf, pref);
+    return true;
+}
+
+llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts, bool prefetched) const {
     const int32_t il = layer.il;
     ggml_context * ctx0 = g.ctx0;
 
@@ -4981,14 +5515,33 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
 
-    // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
-    // the callback reads the selected experts, uploads the missing ones and updates the slot map
-    ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
-    if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
-        return skip();
+    ggml_tensor * slots = nullptr;
+    if (prefetched && pimpl->layers[il].commit_token != nullptr && pimpl->layers[il].slot_map_dev != nullptr && cpu_map == nullptr) {
+        // Split B trigger: host-weight commit_token invokes Stage 2 (uploads banks + slot_map_dev in d.buf),
+        // then slots reads static slot_map_dev (disjoint from compute buffer so SDMA never aliases Split A).
+        ggml_tensor * commit = ggml_get_rows(ctx0, pimpl->layers[il].commit_token, ids);
+        if (!ggml_backend_supports_op(pimpl->backend(il), commit)) {
+            return skip();
+        }
+        ggml_backend_sched_set_tensor_backend(g.sched, commit, pimpl->backend(il));
+        ggml_build_forward_expand(g.gf, commit);
+
+        slots = ggml_get_rows(ctx0, pimpl->layers[il].slot_map_dev, ids); // [1, n_expert_used*n_tokens]
+        if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
+            return skip();
+        }
+        ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
+        g.cb(slots, "ffn_moe_slots", il);
+    } else {
+        // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
+        // the callback reads the selected experts, uploads the missing ones and updates the slot map
+        slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
+        if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
+            return skip();
+        }
+        ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
+        g.cb(slots, "ffn_moe_slots", il);
     }
-    ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
-    g.cb(slots, "ffn_moe_slots", il);
 
     pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
 
@@ -5114,6 +5667,11 @@ uint32_t llama_moe_cache::borrow_n_tokens(const llama_model & model, ggml_backen
 
 bool llama_moe_cache::borrow_vk_enabled() {
     const char * env = std::getenv("LLAMA_MOE_CACHE_BORROW_VK");
+    return env != nullptr && std::atoi(env) != 0;
+}
+
+bool llama_moe_cache::early_prefetch_enabled() {
+    const char * env = std::getenv("LLAMA_MOE_CACHE_EARLY_PREFETCH");
     return env != nullptr && std::atoi(env) != 0;
 }
 

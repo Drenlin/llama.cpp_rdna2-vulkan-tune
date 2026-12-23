@@ -3681,6 +3681,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
         st.ids = ids;
         synced_ids = true;
+    } else {
+        // ensure the previous split has finished using dst's compute-buffer region before overwriting it
+        ggml_backend_synchronize(backend);
     }
 
     // mode 2: synchronize before host uploads on up/down tensors so ReBAR direct copy stays idle-eligible
